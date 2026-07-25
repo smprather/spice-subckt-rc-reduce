@@ -27,7 +27,8 @@ fn cli_accepts_argparse_compatible_forms() {
         .arg(testdata("rc_pi.subckt"))
         .arg(format!("--output={}", out.display()))
         .arg("--algorithm=merge")
-        .arg("--r-threshold=-0.1")
+        .arg("--power-ports=VDD,AVDD")
+        .arg("--ground-ports=VSS,AVSS")
         .status()
         .unwrap();
     assert!(status.success());
@@ -44,6 +45,35 @@ fn cli_accepts_argparse_compatible_forms() {
         .unwrap();
     assert!(status.success());
     assert!(out.exists());
+}
+
+#[test]
+fn cli_defaults_power_and_ground_ports_to_auto() {
+    let input = temp_file("cli-auto-input.subckt");
+    let output = temp_file("cli-auto-output.subckt");
+    fs::write(
+        &input,
+        ".SUBCKT cell VDD VSS IN OUT\n\
+         Rvdd VDD vdd_int 1\n\
+         Rvss VSS vss_int 1\n\
+         Xmp OUT IN VDD vdd_int W=1U L=100N\n\
+         Xmn OUT IN VSS vss_int W=1U L=100N\n\
+         Cvdd IN VDD 1P\n\
+         .ENDS cell\n",
+    )
+    .unwrap();
+
+    let output_text = Command::new(env!("CARGO_BIN_EXE_spice_subckt_rc_reduce"))
+        .arg(&input)
+        .arg("-o")
+        .arg(&output)
+        .arg("-v")
+        .output()
+        .unwrap();
+    assert!(output_text.status.success());
+    let stdout = String::from_utf8(output_text.stdout).unwrap();
+    assert!(stdout.contains("Auto P/G: VDD,VSS"));
+    assert!(output.exists());
 }
 
 #[test]

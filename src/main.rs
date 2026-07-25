@@ -1,6 +1,7 @@
-use rcreduce::graph::{DEFAULT_GROUND_NAMES, from_subcircuit, to_subcircuit};
+use rcreduce::graph::{from_subcircuit, to_subcircuit};
 use rcreduce::merge::reduce_merge;
 use rcreduce::parser::{parse_file, write_file};
+use rcreduce::ports::detect_body_connected_ports;
 use rcreduce::ticer::reduce_ticer;
 use std::collections::BTreeSet;
 use std::env;
@@ -15,8 +16,24 @@ struct Args {
     max_fill: usize,
     r_threshold: f64,
     subckt: Option<String>,
-    ground: Option<BTreeSet<String>>,
+    power_ports: PortList,
+    ground_ports: PortList,
     verbose: bool,
+}
+
+#[derive(Clone, Debug)]
+enum PortList {
+    Auto,
+    Explicit(BTreeSet<String>),
+}
+
+impl PortList {
+    fn resolve(&self, auto_ports: &BTreeSet<String>) -> BTreeSet<String> {
+        match self {
+            Self::Auto => auto_ports.clone(),
+            Self::Explicit(ports) => ports.clone(),
+        }
+    }
 }
 
 fn main() {
@@ -50,7 +67,12 @@ fn run(args: Args) -> Result<(), String> {
             continue;
         }
 
-        let mut graph = from_subcircuit(subckt, args.ground.clone());
+        let auto_ports = detect_body_connected_ports(subckt);
+        let mut ground_names = BTreeSet::new();
+        ground_names.extend(args.power_ports.resolve(&auto_ports));
+        ground_names.extend(args.ground_ports.resolve(&auto_ports));
+
+        let mut graph = from_subcircuit(subckt, Some(ground_names));
         let n_nodes_before = graph.nodes.len();
         let n_elems_before = graph.elements.len();
 
@@ -65,6 +87,9 @@ fn run(args: Args) -> Result<(), String> {
 
         if args.verbose {
             println!("Subcircuit: {}", subckt.name);
+            if !auto_ports.is_empty() {
+                println!("  Auto P/G: {}", join_ports(&auto_ports));
+            }
             println!("  Nodes:    {n_nodes_before} -> {n_nodes_after}");
             println!("  Elements: {n_elems_before} -> {n_elems_after}");
         }
@@ -90,7 +115,8 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     let mut max_fill = 6usize;
     let mut r_threshold = 0.0;
     let mut subckt = None;
-    let mut ground = None;
+    let mut power_ports = PortList::Auto;
+    let mut ground_ports = PortList::Auto;
     let mut verbose = false;
 
     let mut i = 0;
@@ -121,13 +147,8 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                         .map_err(|_| "--r-threshold must be a number".to_string())?;
                 }
                 "--subckt" => subckt = Some(value.to_string()),
-                "--ground" => {
-                    let names = value
-                        .split_whitespace()
-                        .map(str::to_string)
-                        .collect::<BTreeSet<_>>();
-                    ground = Some(names);
-                }
+                "--power-ports" => power_ports = parse_port_list(value)?,
+                "--ground-ports" => ground_ports = parse_port_list(value)?,
                 _ => return Err(format!("unknown option: {option}")),
             }
             i += 1;
@@ -172,15 +193,13 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 i += 1;
                 subckt = Some(take_value(&args, i, "--subckt")?);
             }
-            "--ground" => {
-                let mut names = BTreeSet::new();
+            "--power-ports" => {
                 i += 1;
-                while i < args.len() && !args[i].starts_with('-') {
-                    names.insert(args[i].clone());
-                    i += 1;
-                }
-                i -= 1;
-                ground = Some(names);
+                power_ports = parse_port_list(&take_value(&args, i, "--power-ports")?)?;
+            }
+            "--ground-ports" => {
+                i += 1;
+                ground_ports = parse_port_list(&take_value(&args, i, "--ground-ports")?)?;
             }
             "-v" | "--verbose" => verbose = true,
             value if value.starts_with('-') => return Err(format!("unknown option: {value}")),
@@ -202,7 +221,8 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         max_fill,
         r_threshold,
         subckt,
-        ground,
+        power_ports,
+        ground_ports,
         verbose,
     })
 }
@@ -214,17 +234,39 @@ fn take_value(args: &[String], index: usize, option: &str) -> Result<String, Str
 }
 
 fn usage() -> String {
-    format!(
-        "Usage: spice_subckt_rc_reduce <input.subckt> -o <output.subckt> [options]\n\
+    "Usage: spice_subckt_rc_reduce <input.subckt> -o <output.subckt> [options]\n\
          Options:\n\
            -o, --output <FILE>       Output file (required)\n\
            -a, --algorithm <NAME>    ticer or merge (default: ticer)\n\
                --tau <VALUE>         TICER threshold (default: 1e-12)\n\
                --max-fill <N>        TICER max fill-in edges (default: 6)\n\
                --r-threshold <R>     Merge small resistor threshold (default: 0)\n\
-               --ground <NET...>     Ground/power nets (default: {})\n\
+               --power-ports <LIST>  auto or comma-separated port names (default: auto)\n\
+               --ground-ports <LIST> auto or comma-separated port names (default: auto)\n\
                --subckt <NAME>       Target one subcircuit\n\
-           -v, --verbose             Print reduction statistics",
-        DEFAULT_GROUND_NAMES.join(" ")
-    )
+           -v, --verbose             Print reduction statistics"
+        .to_string()
+}
+
+fn parse_port_list(value: &str) -> Result<PortList, String> {
+    if value.eq_ignore_ascii_case("auto") {
+        return Ok(PortList::Auto);
+    }
+
+    let ports: BTreeSet<String> = value
+        .split(',')
+        .map(str::trim)
+        .filter(|port| !port.is_empty())
+        .map(str::to_string)
+        .collect();
+
+    if ports.is_empty() {
+        Err("port list must be 'auto' or comma-separated names".to_string())
+    } else {
+        Ok(PortList::Explicit(ports))
+    }
+}
+
+fn join_ports(ports: &BTreeSet<String>) -> String {
+    ports.iter().cloned().collect::<Vec<_>>().join(",")
 }

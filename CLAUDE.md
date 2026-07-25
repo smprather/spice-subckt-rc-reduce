@@ -42,10 +42,15 @@ Temperature coefficients (TC1, TC2, etc.) are weighted-averaged when merging res
 
 Nodes are protected from elimination if they are:
 1. Subcircuit ports (from `.SUBCKT` line)
-2. Ground/power nets (configurable via `--ground`)
+2. Ground/power ports (configurable via `--power-ports` and `--ground-ports`)
 3. Connected to any non-R/C element (M, X, Q, D, etc.)
 
 In real PEX netlists, MOSFETs are typically X instances (subcircuit wrappers from foundry models), not raw M elements. The parser handles X instances by discarding params and the subcircuit name, treating the remaining tokens as net nodes.
+
+Power/ground port auto-detection ignores capacitors, shorts all resistors, then
+marks any subcircuit port connected to a transistor body as a supply port. Raw
+`M` elements use drain/gate/source/body order. Four-port `X` instances are
+assumed to be FETs with drain/gate/source/body order.
 
 ## Workflow
 

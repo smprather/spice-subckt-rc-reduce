@@ -61,6 +61,36 @@ fn parses_passthrough_elements() {
 }
 
 #[test]
+fn parses_four_port_x_instance_as_fet_nodes() {
+    let path = temp_file("x-fet.subckt");
+    fs::write(
+        &path,
+        ".SUBCKT cell d g s b\n\
+         X1 d g s b W=1U L=100N\n\
+         .ENDS cell\n",
+    )
+    .unwrap();
+
+    let sf = parse_file(path).unwrap();
+    assert_eq!(sf.subcircuits[0].elements[0].nodes, ["d", "g", "s", "b"]);
+}
+
+#[test]
+fn keeps_three_port_x_instance_model_out_of_nodes() {
+    let path = temp_file("x-subckt.subckt");
+    fs::write(
+        &path,
+        ".SUBCKT cell a b c\n\
+         XU1 a b c INV M=1\n\
+         .ENDS cell\n",
+    )
+    .unwrap();
+
+    let sf = parse_file(path).unwrap();
+    assert_eq!(sf.subcircuits[0].elements[0].nodes, ["a", "b", "c"]);
+}
+
+#[test]
 fn extracts_model_param_format() {
     let tokens = [
         "R6",

@@ -288,13 +288,29 @@ fn parse_x_nodes(tokens: &[String]) -> Vec<String> {
         .position(|token| token.contains('='))
         .unwrap_or(rest.len());
 
-    if param_start > 1 {
+    if param_start == 4 && (param_start == rest.len() || has_fet_params(&rest[param_start..])) {
+        rest[..4].to_vec()
+    } else if param_start > 1 {
         rest[..param_start - 1].to_vec()
     } else if rest.len() > 1 {
         rest[..rest.len() - 1].to_vec()
     } else {
         Vec::new()
     }
+}
+
+fn has_fet_params(tokens: &[String]) -> bool {
+    tokens.iter().any(|token| {
+        let key = token
+            .split_once('=')
+            .map(|(key, _)| key)
+            .unwrap_or(token)
+            .to_ascii_uppercase();
+        matches!(
+            key.as_str(),
+            "W" | "L" | "AD" | "AS" | "PD" | "PS" | "NRD" | "NRS" | "NF"
+        )
+    })
 }
 
 fn element_node_count(etype: &str) -> Option<usize> {

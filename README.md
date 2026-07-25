@@ -25,7 +25,8 @@ cargo run -- input.subckt -o output.subckt [options]
 | `--tau` | TICER: time constant threshold | `1e-12` |
 | `--max-fill` | TICER: max fill-in edges per elimination | `6` |
 | `--r-threshold` | Merge: small resistor merge threshold | `0` (disabled) |
-| `--ground NET ...` | Ground/power net names to protect from elimination | `0 GND gnd VSS vss ...` |
+| `--power-ports` | `auto` or comma-separated subcircuit power ports | `auto` |
+| `--ground-ports` | `auto` or comma-separated subcircuit ground ports | `auto` |
 | `--subckt` | Target a specific subcircuit by name | all |
 | `-v, --verbose` | Print reduction statistics | off |
 
@@ -43,20 +44,26 @@ Merge-based reduction with small resistor elimination:
 cargo run -- input.subckt -o reduced.subckt -a merge --r-threshold 0.1 -v
 ```
 
-Custom ground/power/bulk nets (replaces defaults):
+Override auto-detected power/ground ports:
 
 ```
-cargo run -- input.subckt -o reduced.subckt --ground 0 VDD VSS VBP VBN
+cargo run -- input.subckt -o reduced.subckt --power-ports VDD,AVDD --ground-ports VSS,AVSS
 ```
 
 ## Node Protection
 
 Nodes are never eliminated if they are:
 - **Subcircuit ports** (from the `.SUBCKT` line)
-- **Ground/power nets** (configurable via `--ground`)
+- **Ground/power ports** (configurable via `--power-ports` and `--ground-ports`)
 - **Connected to non-R/C elements** (X instances, MOSFETs, diodes, etc.)
 
 This ensures that nets referenced by device instances (e.g. X subcircuit wrappers from foundry models) are preserved in the reduced output.
+
+By default, `--power-ports auto` and `--ground-ports auto` detect supply ports
+heuristically. The detector ignores capacitors, treats all resistors as shorts,
+then marks any subcircuit port in the same shorted component as a transistor body
+node. Raw `M` elements use drain/gate/source/body order. Four-port `X`
+instances are treated as FETs with drain/gate/source/body order.
 
 ## Algorithms
 
