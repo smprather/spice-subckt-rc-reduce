@@ -27,6 +27,7 @@ fn cli_accepts_argparse_compatible_forms() {
         .arg(testdata("rc_pi.subckt"))
         .arg(format!("--output={}", out.display()))
         .arg("--algorithm=merge")
+        .arg("--pg-tau=5e-12")
         .arg("--power-ports=VDD,AVDD")
         .arg("--ground-ports=VSS,AVSS")
         .status()

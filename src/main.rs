@@ -1,8 +1,8 @@
 use rcreduce::graph::{from_subcircuit, to_subcircuit};
 use rcreduce::merge::reduce_merge;
 use rcreduce::parser::{parse_file, write_file};
-use rcreduce::ports::detect_body_connected_ports;
-use rcreduce::ticer::reduce_ticer;
+use rcreduce::ports::{detect_body_connected_ports, detect_resistor_shorted_nodes};
+use rcreduce::ticer::reduce_ticer_with_pg_tau;
 use std::collections::BTreeSet;
 use std::env;
 use std::process;
@@ -13,6 +13,7 @@ struct Args {
     output: String,
     algorithm: String,
     tau: f64,
+    pg_tau: f64,
     max_fill: usize,
     r_threshold: f64,
     subckt: Option<String>,
@@ -71,13 +72,20 @@ fn run(args: Args) -> Result<(), String> {
         let mut ground_names = BTreeSet::new();
         ground_names.extend(args.power_ports.resolve(&auto_ports));
         ground_names.extend(args.ground_ports.resolve(&auto_ports));
+        let pg_nodes = detect_resistor_shorted_nodes(subckt, &ground_names);
 
         let mut graph = from_subcircuit(subckt, Some(ground_names));
         let n_nodes_before = graph.nodes.len();
         let n_elems_before = graph.elements.len();
 
         match args.algorithm.as_str() {
-            "ticer" => reduce_ticer(&mut graph, args.tau, args.max_fill),
+            "ticer" => reduce_ticer_with_pg_tau(
+                &mut graph,
+                args.tau,
+                args.pg_tau,
+                &pg_nodes,
+                args.max_fill,
+            ),
             "merge" => reduce_merge(&mut graph, args.r_threshold),
             _ => return Err(format!("invalid algorithm: {}", args.algorithm)),
         }
@@ -112,6 +120,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     let mut output = None;
     let mut algorithm = "ticer".to_string();
     let mut tau = 1e-12;
+    let mut pg_tau = 5e-12;
     let mut max_fill = 6usize;
     let mut r_threshold = 0.0;
     let mut subckt = None;
@@ -135,6 +144,11 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                     tau = value
                         .parse()
                         .map_err(|_| "--tau must be a number".to_string())?;
+                }
+                "--pg-tau" => {
+                    pg_tau = value
+                        .parse()
+                        .map_err(|_| "--pg-tau must be a number".to_string())?;
                 }
                 "--max-fill" => {
                     max_fill = value
@@ -177,6 +191,12 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                     .parse()
                     .map_err(|_| "--tau must be a number".to_string())?;
             }
+            "--pg-tau" => {
+                i += 1;
+                pg_tau = take_value(&args, i, "--pg-tau")?
+                    .parse()
+                    .map_err(|_| "--pg-tau must be a number".to_string())?;
+            }
             "--max-fill" => {
                 i += 1;
                 max_fill = take_value(&args, i, "--max-fill")?
@@ -218,6 +238,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         output: output.ok_or_else(|| "missing required --output".to_string())?,
         algorithm,
         tau,
+        pg_tau,
         max_fill,
         r_threshold,
         subckt,
@@ -239,6 +260,7 @@ fn usage() -> String {
            -o, --output <FILE>       Output file (required)\n\
            -a, --algorithm <NAME>    ticer or merge (default: ticer)\n\
                --tau <VALUE>         TICER threshold (default: 1e-12)\n\
+               --pg-tau <VALUE>      TICER threshold for power/ground nets (default: 5e-12)\n\
                --max-fill <N>        TICER max fill-in edges (default: 6)\n\
                --r-threshold <R>     Merge small resistor threshold (default: 0)\n\
                --power-ports <LIST>  auto or comma-separated port names (default: auto)\n\

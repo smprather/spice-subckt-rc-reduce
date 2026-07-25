@@ -1,6 +1,6 @@
 use crate::graph::{RcElement, RcGraph, merge_params};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 pub fn compute_tau(graph: &RcGraph, node: &str) -> f64 {
     let resistors = graph.resistors_at(node);
@@ -24,9 +24,26 @@ pub fn compute_tau(graph: &RcGraph, node: &str) -> f64 {
 }
 
 pub fn reduce_ticer(graph: &mut RcGraph, tau_threshold: f64, max_fill: usize) {
+    reduce_ticer_with_pg_tau(
+        graph,
+        tau_threshold,
+        tau_threshold,
+        &BTreeSet::new(),
+        max_fill,
+    );
+}
+
+pub fn reduce_ticer_with_pg_tau(
+    graph: &mut RcGraph,
+    tau_threshold: f64,
+    pg_tau_threshold: f64,
+    pg_nodes: &BTreeSet<String>,
+    max_fill: usize,
+) {
     let mut heap = BinaryHeap::new();
     let mut counter = 0usize;
     let mut node_version: BTreeMap<String, usize> = BTreeMap::new();
+    let max_threshold = tau_threshold.max(pg_tau_threshold);
 
     for node in graph.nodes.iter() {
         if !graph.is_internal(node) {
@@ -52,8 +69,16 @@ pub fn reduce_ticer(graph: &mut RcGraph, tau_threshold: f64, max_fill: usize) {
         if !graph.is_internal(&entry.node) {
             continue;
         }
-        if entry.tau >= tau_threshold {
+        if entry.tau >= max_threshold {
             break;
+        }
+        let node_threshold = if pg_nodes.contains(&entry.node) {
+            pg_tau_threshold
+        } else {
+            tau_threshold
+        };
+        if entry.tau >= node_threshold {
+            continue;
         }
 
         let affected = graph.neighbors(&entry.node);

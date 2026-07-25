@@ -52,6 +52,9 @@ marks any subcircuit port connected to a transistor body as a supply port. Raw
 `M` elements use drain/gate/source/body order. Four-port `X` instances are
 assumed to be FETs with drain/gate/source/body order.
 
+TICER uses `--pg-tau` for internal nodes on resistor-shorted power/ground
+networks, and `--tau` elsewhere.
+
 ## Workflow
 
 - Keep `README.md` in sync with any changes to configuration, CLI options, usage, or behavior.

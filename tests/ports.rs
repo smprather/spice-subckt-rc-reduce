@@ -1,5 +1,6 @@
 use rcreduce::parser::parse_file;
-use rcreduce::ports::detect_body_connected_ports;
+use rcreduce::ports::{detect_body_connected_ports, detect_resistor_shorted_nodes};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
@@ -63,4 +64,29 @@ fn ignores_three_port_x_instance_with_model_and_params() {
     let sf = parse_file(path).unwrap();
     let detected = detect_body_connected_ports(&sf.subcircuits[0]);
     assert!(detected.is_empty());
+}
+
+#[test]
+fn detects_nodes_resistor_shorted_to_selected_ports() {
+    let path = temp_file("shorted-nodes.subckt");
+    fs::write(
+        &path,
+        ".SUBCKT cell VDD IN OUT\n\
+         Rvdd VDD vdd_1 1\n\
+         Rvdd2 vdd_1 vdd_2 1\n\
+         Cvdd vdd_2 IN 1P\n\
+         Rout OUT out_1 1\n\
+         .ENDS cell\n",
+    )
+    .unwrap();
+
+    let sf = parse_file(path).unwrap();
+    let selected = BTreeSet::from(["VDD".to_string()]);
+    let nodes = detect_resistor_shorted_nodes(&sf.subcircuits[0], &selected);
+    assert!(nodes.contains("VDD"));
+    assert!(nodes.contains("vdd_1"));
+    assert!(nodes.contains("vdd_2"));
+    assert!(!nodes.contains("IN"));
+    assert!(!nodes.contains("OUT"));
+    assert!(!nodes.contains("out_1"));
 }

@@ -23,6 +23,7 @@ cargo run -- input.subckt -o output.subckt [options]
 | `-o, --output` | Output file (required) | — |
 | `-a, --algorithm` | `ticer` or `merge` | `ticer` |
 | `--tau` | TICER: time constant threshold | `1e-12` |
+| `--pg-tau` | TICER: power/ground net time constant threshold | `5e-12` |
 | `--max-fill` | TICER: max fill-in edges per elimination | `6` |
 | `--r-threshold` | Merge: small resistor merge threshold | `0` (disabled) |
 | `--power-ports` | `auto` or comma-separated subcircuit power ports | `auto` |
@@ -64,6 +65,9 @@ heuristically. The detector ignores capacitors, treats all resistors as shorts,
 then marks any subcircuit port in the same shorted component as a transistor body
 node. Raw `M` elements use drain/gate/source/body order. Four-port `X`
 instances are treated as FETs with drain/gate/source/body order.
+
+TICER uses `--pg-tau` for internal nodes on resistor-shorted power/ground
+networks, and `--tau` elsewhere.
 
 ## Algorithms
 

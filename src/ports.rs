@@ -2,6 +2,37 @@ use crate::parser::{Element, Subcircuit};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub fn detect_body_connected_ports(subckt: &Subcircuit) -> BTreeSet<String> {
+    let mut uf = build_resistor_short_union(subckt);
+
+    let body_roots: BTreeSet<String> = subckt
+        .elements
+        .iter()
+        .filter_map(fet_body_node)
+        .map(|node| uf.find(&node))
+        .collect();
+
+    subckt
+        .ports
+        .iter()
+        .filter(|port| body_roots.contains(&uf.find(port)))
+        .cloned()
+        .collect()
+}
+
+pub fn detect_resistor_shorted_nodes(
+    subckt: &Subcircuit,
+    ports: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut uf = build_resistor_short_union(subckt);
+    let port_roots: BTreeSet<String> = ports.iter().map(|port| uf.find(port)).collect();
+
+    uf.nodes()
+        .into_iter()
+        .filter(|node| port_roots.contains(&uf.find(node)))
+        .collect()
+}
+
+fn build_resistor_short_union(subckt: &Subcircuit) -> UnionFind {
     let mut uf = UnionFind::default();
 
     for port in &subckt.ports {
@@ -17,19 +48,7 @@ pub fn detect_body_connected_ports(subckt: &Subcircuit) -> BTreeSet<String> {
         }
     }
 
-    let body_roots: BTreeSet<String> = subckt
-        .elements
-        .iter()
-        .filter_map(fet_body_node)
-        .map(|node| uf.find(&node))
-        .collect();
-
-    subckt
-        .ports
-        .iter()
-        .filter(|port| body_roots.contains(&uf.find(port)))
-        .cloned()
-        .collect()
+    uf
 }
 
 fn fet_body_node(elem: &Element) -> Option<String> {
@@ -101,5 +120,9 @@ impl UnionFind {
         if left_root != right_root {
             self.parent.insert(right_root, left_root);
         }
+    }
+
+    fn nodes(&self) -> Vec<String> {
+        self.parent.keys().cloned().collect()
     }
 }
