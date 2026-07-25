@@ -8,26 +8,23 @@ RC reduction tool for SPICE subcircuit (`.subckt`) models. Parses parasitic RC n
 
 ## Development Environment
 
-- Python 3.14 (managed via `.python-version`)
-- Package management: [uv](https://docs.astral.sh/uv/) (uses `pyproject.toml`)
-- Build system: hatchling
-- Dev dependency: pytest
+- Rust 1.96+
+- Build/test tool: Cargo
 
 ## Commands
 
-- **Run:** `uv run spice_subckt_rc_reduce <args>`
-- **Test:** `uv run pytest`
-- **Add dependency:** `uv add <package>`
-- **Sync environment:** `uv sync`
+- **Run:** `cargo run -- <input.subckt> -o <output.subckt> [options]`
+- **Test:** `cargo test`
+- **Build:** `cargo build --release`
 
 ## Architecture
 
-- `main.py` — CLI entry point (argparse), registered as `spice_subckt_rc_reduce` console script
-- `rcreduce/value.py` — SPICE engineering notation parser/formatter
-- `rcreduce/parser.py` — `.subckt` file parsing and writing
-- `rcreduce/graph.py` — RC network graph representation
-- `rcreduce/ticer.py` — TICER reduction algorithm
-- `rcreduce/merge.py` — Simple node-merging reduction
+- `src/main.rs` — CLI entry point, binary name `spice_subckt_rc_reduce`
+- `src/value.rs` — SPICE engineering notation parser/formatter
+- `src/parser.rs` — `.subckt` file parsing and writing
+- `src/graph.rs` — RC network graph representation
+- `src/ticer.rs` — TICER reduction algorithm
+- `src/merge.rs` — Simple node-merging reduction
 
 ## Domain Context
 

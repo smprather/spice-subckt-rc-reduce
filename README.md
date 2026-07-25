@@ -4,16 +4,16 @@ RC reduction tool for SPICE subcircuit (`.subckt`) models. Simplifies parasitic 
 
 ## Installation
 
-Requires Python 3.14+ and [uv](https://docs.astral.sh/uv/).
+Requires Rust 1.96+ and Cargo.
 
 ```
-uv sync
+cargo build --release
 ```
 
 ## Usage
 
 ```
-uv run spice_subckt_rc_reduce input.subckt -o output.subckt [options]
+cargo run -- input.subckt -o output.subckt [options]
 ```
 
 ### Options
@@ -34,19 +34,19 @@ uv run spice_subckt_rc_reduce input.subckt -o output.subckt [options]
 TICER reduction with 1ns threshold:
 
 ```
-uv run spice_subckt_rc_reduce input.subckt -o reduced.subckt -a ticer --tau 1e-9 -v
+cargo run -- input.subckt -o reduced.subckt -a ticer --tau 1e-9 -v
 ```
 
 Merge-based reduction with small resistor elimination:
 
 ```
-uv run spice_subckt_rc_reduce input.subckt -o reduced.subckt -a merge --r-threshold 0.1 -v
+cargo run -- input.subckt -o reduced.subckt -a merge --r-threshold 0.1 -v
 ```
 
 Custom ground/power/bulk nets (replaces defaults):
 
 ```
-uv run spice_subckt_rc_reduce input.subckt -o reduced.subckt --ground 0 VDD VSS VBP VBN
+cargo run -- input.subckt -o reduced.subckt --ground 0 VDD VSS VBP VBN
 ```
 
 ## Node Protection
@@ -69,6 +69,5 @@ Both algorithms preserve model names and weighted-average temperature coefficien
 ## Development
 
 ```
-uv sync
-uv run pytest
+cargo test
 ```
