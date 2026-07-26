@@ -1,6 +1,7 @@
 use crate::value::{format_value, parse_value};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::{self, BufWriter, Write};
 use std::path::Path;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -12,6 +13,13 @@ pub struct Element {
     pub model: String,
     pub params: BTreeMap<String, String>,
     pub raw_line: String,
+}
+
+impl Element {
+    /// True for comment and blank lines kept so the output preserves them.
+    pub fn is_text_only(&self) -> bool {
+        self.element_type.is_empty()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -27,6 +35,8 @@ pub struct SpiceFile {
     pub subcircuits: Vec<Subcircuit>,
     pub header_lines: Vec<String>,
     pub trailer_lines: Vec<String>,
+    /// Non-fatal problems found while parsing, for the caller to report.
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -37,15 +47,22 @@ pub struct RcParseResult {
 }
 
 pub fn join_continuation_lines(lines: &[String]) -> Vec<String> {
+    join_continuations(lines.iter().map(String::as_str))
+}
+
+/// Folds `+` continuation lines into the line they extend. Takes an iterator so
+/// reading a file does not have to materialise the raw lines first.
+fn join_continuations<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut result: Vec<String> = Vec::new();
     for line in lines {
         let stripped = line.trim();
-        if stripped.starts_with('+') && !result.is_empty() {
-            let prev = result.last_mut().expect("checked non-empty");
+        if stripped.starts_with('+')
+            && let Some(prev) = result.last_mut()
+        {
             prev.push(' ');
             prev.push_str(stripped[1..].trim());
         } else {
-            result.push(line.clone());
+            result.push(line.to_string());
         }
     }
     result
@@ -97,23 +114,20 @@ pub fn extract_rc_info(etype: &str, tokens: &[String]) -> Option<RcParseResult> 
 pub fn parse_file(path: impl AsRef<Path>) -> Result<SpiceFile, String> {
     let raw = fs::read_to_string(path.as_ref())
         .map_err(|err| format!("{}: {err}", path.as_ref().display()))?;
-    let raw_lines: Vec<String> = raw.lines().map(str::to_string).collect();
-    let lines = join_continuation_lines(&raw_lines);
+    let lines = join_continuations(raw.lines());
 
     let mut spice_file = SpiceFile::default();
     let mut current_subckt: Option<Subcircuit> = None;
-    let mut in_subckt = false;
 
     for line in lines {
         let stripped = line.trim();
 
         if stripped.is_empty() || stripped.starts_with('*') {
-            if !in_subckt {
-                if spice_file.subcircuits.is_empty() {
-                    spice_file.header_lines.push(line);
-                } else {
-                    spice_file.trailer_lines.push(line);
-                }
+            match current_subckt.as_mut() {
+                // Comments and blank lines inside a subcircuit are carried
+                // through as text-only elements so they survive rewriting.
+                Some(subckt) => subckt.elements.push(text_only_element(&line)),
+                None => push_outside_line(&mut spice_file, line),
             }
             continue;
         }
@@ -122,7 +136,17 @@ pub fn parse_file(path: impl AsRef<Path>) -> Result<SpiceFile, String> {
         if upper.starts_with(".SUBCKT") {
             let tokens: Vec<String> = stripped.split_whitespace().map(str::to_string).collect();
             if tokens.len() < 2 {
+                spice_file
+                    .warnings
+                    .push(format!("ignoring malformed .SUBCKT line: {stripped}"));
                 continue;
+            }
+            if let Some(unterminated) = current_subckt.take() {
+                spice_file.warnings.push(format!(
+                    "subcircuit {} has no .ENDS; closing it at the next .SUBCKT",
+                    unterminated.name
+                ));
+                spice_file.subcircuits.push(unterminated);
             }
             let mut ports = Vec::new();
             let mut raw_params = String::new();
@@ -139,90 +163,130 @@ pub fn parse_file(path: impl AsRef<Path>) -> Result<SpiceFile, String> {
                 elements: Vec::new(),
                 raw_params,
             });
-            in_subckt = true;
             continue;
         }
 
         if upper.starts_with(".ENDS") {
-            if let Some(subckt) = current_subckt.take() {
-                spice_file.subcircuits.push(subckt);
+            match current_subckt.take() {
+                Some(subckt) => spice_file.subcircuits.push(subckt),
+                None => spice_file
+                    .warnings
+                    .push(format!("ignoring .ENDS outside a subcircuit: {stripped}")),
             }
-            in_subckt = false;
             continue;
         }
 
-        if in_subckt {
-            if let Some(subckt) = current_subckt.as_mut() {
-                subckt.elements.push(parse_element(stripped));
+        match current_subckt.as_mut() {
+            Some(subckt) => {
+                let (element, warning) = parse_element(stripped);
+                subckt.elements.push(element);
+                spice_file.warnings.extend(warning);
             }
-        } else if spice_file.subcircuits.is_empty() {
-            spice_file.header_lines.push(line);
-        } else {
-            spice_file.trailer_lines.push(line);
+            None => push_outside_line(&mut spice_file, line),
         }
+    }
+
+    // A subcircuit left open at EOF is kept rather than silently dropped.
+    if let Some(unterminated) = current_subckt.take() {
+        spice_file.warnings.push(format!(
+            "subcircuit {} has no .ENDS; closing it at end of file",
+            unterminated.name
+        ));
+        spice_file.subcircuits.push(unterminated);
     }
 
     Ok(spice_file)
 }
 
-pub fn write_file(spice_file: &SpiceFile, path: impl AsRef<Path>) -> Result<(), String> {
-    let mut lines = Vec::new();
+fn push_outside_line(spice_file: &mut SpiceFile, line: String) {
+    if spice_file.subcircuits.is_empty() {
+        spice_file.header_lines.push(line);
+    } else {
+        spice_file.trailer_lines.push(line);
+    }
+}
 
-    lines.extend(spice_file.header_lines.iter().cloned());
+fn text_only_element(line: &str) -> Element {
+    Element {
+        name: String::new(),
+        element_type: String::new(),
+        nodes: Vec::new(),
+        value: None,
+        model: String::new(),
+        params: BTreeMap::new(),
+        raw_line: line.to_string(),
+    }
+}
+
+/// Streams the netlist out. A large PEX file holds hundreds of thousands of
+/// lines, so nothing is buffered whole a second time.
+pub fn write_file(spice_file: &SpiceFile, path: impl AsRef<Path>) -> Result<(), String> {
+    let path = path.as_ref();
+    let file = fs::File::create(path).map_err(|err| format!("{}: {err}", path.display()))?;
+    let mut out = BufWriter::new(file);
+
+    write_all(spice_file, &mut out).map_err(|err| format!("{}: {err}", path.display()))?;
+    out.flush()
+        .map_err(|err| format!("{}: {err}", path.display()))
+}
+
+fn write_all(spice_file: &SpiceFile, out: &mut impl Write) -> io::Result<()> {
+    for line in &spice_file.header_lines {
+        writeln!(out, "{line}")?;
+    }
 
     for subckt in &spice_file.subcircuits {
-        let mut parts = vec![".SUBCKT".to_string(), subckt.name.clone()];
-        parts.extend(subckt.ports.iter().cloned());
-        if !subckt.raw_params.is_empty() {
-            parts.push(subckt.raw_params.clone());
+        write!(out, ".SUBCKT {}", subckt.name)?;
+        for port in &subckt.ports {
+            write!(out, " {port}")?;
         }
-        lines.push(parts.join(" "));
+        if !subckt.raw_params.is_empty() {
+            write!(out, " {}", subckt.raw_params)?;
+        }
+        writeln!(out)?;
 
         for elem in &subckt.elements {
             if matches!(elem.element_type.as_str(), "R" | "C")
                 && let Some(value) = elem.value
             {
-                let mut parts = vec![
-                    elem.name.clone(),
-                    elem.nodes[0].clone(),
-                    elem.nodes[1].clone(),
-                ];
-                if !elem.model.is_empty() {
-                    parts.push(elem.model.clone());
-                    parts.push(format!("{}={}", elem.element_type, format_value(value)));
+                write!(out, "{} {} {}", elem.name, elem.nodes[0], elem.nodes[1])?;
+                if elem.model.is_empty() {
+                    write!(out, " {}", format_value(value))?;
                 } else {
-                    parts.push(format_value(value));
+                    write!(
+                        out,
+                        " {} {}={}",
+                        elem.model,
+                        elem.element_type,
+                        format_value(value)
+                    )?;
                 }
                 for (key, val) in &elem.params {
-                    parts.push(format!("{key}={val}"));
+                    write!(out, " {key}={val}")?;
                 }
-                lines.push(parts.join(" "));
+                writeln!(out)?;
             } else {
-                lines.push(elem.raw_line.clone());
+                writeln!(out, "{}", elem.raw_line)?;
             }
         }
 
-        lines.push(format!(".ENDS {}", subckt.name));
+        writeln!(out, ".ENDS {}", subckt.name)?;
     }
 
-    lines.extend(spice_file.trailer_lines.iter().cloned());
+    for line in &spice_file.trailer_lines {
+        writeln!(out, "{line}")?;
+    }
 
-    fs::write(path.as_ref(), format!("{}\n", lines.join("\n")))
-        .map_err(|err| format!("{}: {err}", path.as_ref().display()))
+    Ok(())
 }
 
-fn parse_element(line: &str) -> Element {
+/// Parses one element line, also returning a warning when an R or C looks like
+/// it should have a value but none could be read. Such an element is treated as
+/// a passthrough, which silently blocks reduction, so the caller must say so.
+fn parse_element(line: &str) -> (Element, Option<String>) {
     let stripped = line.trim();
     if stripped.is_empty() {
-        return Element {
-            name: String::new(),
-            element_type: String::new(),
-            nodes: Vec::new(),
-            value: None,
-            model: String::new(),
-            params: BTreeMap::new(),
-            raw_line: line.to_string(),
-        };
+        return (text_only_element(line), None);
     }
 
     let tokens: Vec<String> = stripped.split_whitespace().map(str::to_string).collect();
@@ -237,50 +301,76 @@ fn parse_element(line: &str) -> Element {
         let node_a = tokens[1].clone();
         let node_b = tokens[2].clone();
         if let Some(info) = extract_rc_info(&etype, &tokens) {
-            return Element {
+            return (
+                Element {
+                    name,
+                    element_type: etype,
+                    nodes: vec![node_a, node_b],
+                    value: Some(info.value),
+                    model: info.model,
+                    params: info.params,
+                    raw_line: stripped.to_string(),
+                },
+                None,
+            );
+        }
+        let warning = format!(
+            "{name}: no {etype} value found, keeping the line unchanged and protecting its nodes"
+        );
+        return (
+            Element {
                 name,
                 element_type: etype,
                 nodes: vec![node_a, node_b],
-                value: Some(info.value),
-                model: info.model,
-                params: info.params,
+                value: None,
+                model: String::new(),
+                params: BTreeMap::new(),
                 raw_line: stripped.to_string(),
-            };
+            },
+            Some(warning),
+        );
+    }
+
+    let nodes = if name.starts_with('.') {
+        // Dot directives (.MODEL, .PARAM, .IC, ...) carry no nodes.
+        Vec::new()
+    } else if etype == "X" {
+        parse_x_nodes(&tokens)
+    } else {
+        match element_node_count(&etype) {
+            Some(count) if tokens.len() > count => tokens[1..1 + count].to_vec(),
+            // Unknown or truncated element: protect every leading token that is
+            // not a `key=value` param. Over-protecting costs some reduction;
+            // under-protecting leaves dangling node references in the output.
+            _ => leading_non_param_tokens(&tokens),
         }
-        return Element {
+    };
+
+    (
+        Element {
             name,
             element_type: etype,
-            nodes: vec![node_a, node_b],
+            nodes,
             value: None,
             model: String::new(),
             params: BTreeMap::new(),
             raw_line: stripped.to_string(),
-        };
-    }
-
-    let nodes = if etype == "X" {
-        parse_x_nodes(&tokens)
-    } else if let Some(count) = element_node_count(&etype) {
-        if tokens.len() > count {
-            tokens[1..1 + count].to_vec()
-        } else {
-            Vec::new()
-        }
-    } else {
-        Vec::new()
-    };
-
-    Element {
-        name,
-        element_type: etype,
-        nodes,
-        value: None,
-        model: String::new(),
-        params: BTreeMap::new(),
-        raw_line: stripped.to_string(),
-    }
+        },
+        None,
+    )
 }
 
+fn leading_non_param_tokens(tokens: &[String]) -> Vec<String> {
+    tokens
+        .iter()
+        .skip(1)
+        .take_while(|token| !token.contains('='))
+        .cloned()
+        .collect()
+}
+
+/// Nodes of an `X` subcircuit instance: every token before the params, minus
+/// the trailing subcircuit name.
 fn parse_x_nodes(tokens: &[String]) -> Vec<String> {
     let rest = &tokens[1..];
     let param_start = rest
@@ -288,9 +378,7 @@ fn parse_x_nodes(tokens: &[String]) -> Vec<String> {
         .position(|token| token.contains('='))
         .unwrap_or(rest.len());
 
-    if param_start == 4 && (param_start == rest.len() || has_fet_params(&rest[param_start..])) {
-        rest[..4].to_vec()
-    } else if param_start > 1 {
+    if param_start > 1 {
         rest[..param_start - 1].to_vec()
     } else if rest.len() > 1 {
         rest[..rest.len() - 1].to_vec()
@@ -299,26 +387,13 @@ fn parse_x_nodes(tokens: &[String]) -> Vec<String> {
     }
 }
 
-fn has_fet_params(tokens: &[String]) -> bool {
-    tokens.iter().any(|token| {
-        let key = token
-            .split_once('=')
-            .map(|(key, _)| key)
-            .unwrap_or(token)
-            .to_ascii_uppercase();
-        matches!(
-            key.as_str(),
-            "W" | "L" | "AD" | "AS" | "PD" | "PS" | "NRD" | "NRS" | "NF"
-        )
-    })
-}
-
 fn element_node_count(etype: &str) -> Option<usize> {
     match etype {
         "M" => Some(4),
         "Q" => Some(3),
         "D" => Some(2),
         "J" => Some(3),
+        "Z" => Some(3),
         "L" => Some(2),
         "V" => Some(2),
         "I" => Some(2),
@@ -326,6 +401,13 @@ fn element_node_count(etype: &str) -> Option<usize> {
         "F" => Some(2),
         "G" => Some(4),
         "H" => Some(2),
+        "B" => Some(2),
+        "S" => Some(4),
+        "W" => Some(2),
+        "T" => Some(4),
+        "O" => Some(4),
+        // Mutual inductance couples two inductors by name, not by node.
+        "K" => Some(0),
         _ => None,
     }
 }

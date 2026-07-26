@@ -133,3 +133,98 @@ fn pg_tau_applies_to_power_ground_nodes() {
     );
     assert!(!g.nodes.contains("n_pg"));
 }
+
+#[test]
+fn redistributed_capacitance_never_lands_on_ground() {
+    // A node dangling off ground contributes nothing at the ports, and its
+    // capacitance must not come back as a ground-to-ground self loop.
+    let mut g = graph(&["a", "b"]);
+    g.add_element(RcElement::new("R1", "R", 100.0, "a", "b"));
+    g.add_element(RcElement::new("Rsub", "R", 1.0, "0", "sub"));
+    g.add_element(RcElement::new("Csub", "C", 1e-15, "sub", "0"));
+    reduce_ticer(&mut g, 1e-12, 6);
+
+    assert!(!g.nodes.contains("sub"));
+    for elem in g.elements.values() {
+        assert_ne!(elem.node_a, elem.node_b, "self loop: {}", elem.name);
+    }
+}
+
+#[test]
+fn new_ground_capacitance_uses_an_existing_ground_net() {
+    // With VSS as the only ground net, redistribution must tie to VSS rather
+    // than inventing a net 0 that the netlist never mentions.
+    let mut ground = BTreeSet::new();
+    ground.insert("VSS".to_string());
+    let mut g = RcGraph::new(
+        ["in", "out", "VSS"].iter().map(|p| p.to_string()).collect(),
+        Some(ground),
+    );
+    g.add_element(RcElement::new("R1", "R", 100.0, "in", "n1"));
+    g.add_element(RcElement::new("R2", "R", 100.0, "n1", "out"));
+    g.add_element(RcElement::new("C1", "C", 1e-15, "n1", "VSS"));
+    reduce_ticer(&mut g, 1e-12, 6);
+
+    assert!(!g.nodes.contains("0"));
+    let ground_caps: f64 = g
+        .elements
+        .values()
+        .filter(|e| e.etype == "C" && (e.node_a == "VSS" || e.node_b == "VSS"))
+        .map(|e| e.value)
+        .sum();
+    approx(ground_caps, 1e-15);
+}
+
+#[test]
+fn coupling_capacitance_stays_coupled_to_the_far_node() {
+    // Eliminating n1 must not strip n2 of the charge it shared with n1.
+    let mut g = graph(&["in", "out"]);
+    g.add_element(RcElement::new("R1", "R", 100.0, "in", "n1"));
+    g.add_element(RcElement::new("R2", "R", 100.0, "n1", "out"));
+    g.add_element(RcElement::new("Cc", "C", 5e-15, "n1", "n2"));
+    g.add_element(RcElement::new("R3", "R", 1e6, "n2", "out"));
+    g.add_element(RcElement::new("C2", "C", 1e-15, "n2", "0"));
+    reduce_ticer(&mut g, 1e-12, 6);
+
+    assert!(!g.nodes.contains("n1"));
+    approx(g.total_capacitance_at("n2"), 6e-15);
+}
+
+#[test]
+fn eliminated_resistors_carry_model_and_temperature_coefficients() {
+    let mut g = graph(&["in", "out"]);
+    let params = || {
+        let mut p = std::collections::BTreeMap::new();
+        p.insert("TC1".to_string(), "0.0001".to_string());
+        p
+    };
+    g.add_element(RcElement::with_model_params(
+        "R1",
+        "R",
+        100.0,
+        "in",
+        "n1",
+        "res_mod",
+        params(),
+    ));
+    g.add_element(RcElement::with_model_params(
+        "R2",
+        "R",
+        300.0,
+        "n1",
+        "out",
+        "res_mod",
+        params(),
+    ));
+    g.add_element(RcElement::new("C1", "C", 1e-15, "n1", "0"));
+    reduce_ticer(&mut g, 1e-12, 6);
+
+    let merged = g
+        .elements
+        .values()
+        .find(|e| e.etype == "R")
+        .expect("series resistor survives");
+    approx(merged.value, 400.0);
+    assert_eq!(merged.model, "res_mod");
+    assert_eq!(merged.params.get("TC1").map(String::as_str), Some("0.0001"));
+}

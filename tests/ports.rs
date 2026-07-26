@@ -17,7 +17,7 @@ fn detects_ports_connected_to_fet_bodies_through_resistors() {
          Rvdd VDD vdd_int 1\n\
          Rvss VSS vss_int 1\n\
          Cbulk BULK vdd_int 1P\n\
-         Xmp OUT IN VDD vdd_int W=1U L=100N\n\
+         Xmp OUT IN VDD vdd_int pmos W=1U L=100N\n\
          Xmn OUT IN VSS vss_int nmos W=1U L=100N\n\
          .ENDS cell\n",
     )

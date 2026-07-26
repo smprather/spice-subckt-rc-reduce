@@ -1,3 +1,4 @@
+/// SPICE scale suffixes, longest first so `MEG`/`MIL` win over `M`.
 const SUFFIXES: &[(&str, f64)] = &[
     ("MEG", 1e6),
     ("MIL", 25.4e-6),
@@ -11,41 +12,99 @@ const SUFFIXES: &[(&str, f64)] = &[
     ("F", 1e-15),
 ];
 
-const FORMAT_TABLE: &[(f64, &str)] = &[
-    (1e12, "T"),
-    (1e9, "G"),
-    (1e6, "MEG"),
-    (1e3, "K"),
-    (1e0, ""),
-    (1e-3, "M"),
-    (1e-6, "U"),
-    (1e-9, "N"),
-    (1e-12, "P"),
-    (1e-15, "F"),
+/// Output bands as `(match threshold, divisor, suffix)`. The divisor is listed
+/// separately from the threshold so the unsuffixed band can span three decades:
+/// milli is deliberately never emitted, because `M` means milli in SPICE but
+/// reads as mega to most people and to some simulators, and the language is
+/// case-insensitive so `m` cannot disambiguate it. Values from 0.001 up to
+/// 999.9 are written as plain decimals instead. `M` is still accepted on input.
+const FORMAT_TABLE: &[(f64, f64, &str)] = &[
+    (1e12, 1e12, "T"),
+    (1e9, 1e9, "G"),
+    (1e6, 1e6, "MEG"),
+    (1e3, 1e3, "K"),
+    (1e-3, 1e0, ""),
+    (1e-6, 1e-6, "U"),
+    (1e-9, 1e-9, "N"),
+    (1e-12, 1e-12, "P"),
+    (1e-15, 1e-15, "F"),
 ];
 
+/// Parses a SPICE value: a number, an optional scale suffix, and optional
+/// trailing unit text. Like SPICE, everything after the scale suffix is
+/// ignored, so `1.5pF`, `1kOhm` and `10nH` all parse.
 pub fn parse_value(input: &str) -> Result<f64, String> {
     let s = input.trim();
-    if s.is_empty() {
-        return Err(format!("Cannot parse SPICE value: {input:?}"));
+    let (number, tail) =
+        split_number(s).ok_or_else(|| format!("Cannot parse SPICE value: {input:?}"))?;
+
+    Ok(number * scale_of(tail))
+}
+
+/// Splits a leading floating-point number off `s`, returning it with the
+/// remaining text. Only consumes an `e`/`E` exponent when it is well formed,
+/// so `1E12` reads as a number while `1Erbium` reads as 1 with tail `Erbium`.
+fn split_number(s: &str) -> Option<(f64, &str)> {
+    let bytes = s.as_bytes();
+    let mut end = 0;
+
+    if end < bytes.len() && (bytes[end] == b'+' || bytes[end] == b'-') {
+        end += 1;
     }
 
-    let upper = s.to_ascii_uppercase();
-    for (suffix, multiplier) in SUFFIXES {
-        if upper.ends_with(suffix) {
-            let number_part = &s[..s.len() - suffix.len()].trim();
-            if number_part.is_empty() {
-                break;
-            }
-            return number_part
-                .parse::<f64>()
-                .map(|number| number * multiplier)
-                .map_err(|_| format!("Cannot parse SPICE value: {input:?}"));
+    let digits_start = end;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+    if end < bytes.len() && bytes[end] == b'.' {
+        end += 1;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
         }
     }
+    if end == digits_start || (end == digits_start + 1 && bytes[digits_start] == b'.') {
+        return None;
+    }
 
-    s.parse::<f64>()
-        .map_err(|_| format!("Cannot parse SPICE value: {input:?}"))
+    if let Some(exponent_end) = exponent_end(bytes, end) {
+        end = exponent_end;
+    }
+
+    s[..end]
+        .parse::<f64>()
+        .ok()
+        .map(|number| (number, &s[end..]))
+}
+
+/// Returns the index just past a well-formed `e[+-]?digits` exponent at `start`.
+fn exponent_end(bytes: &[u8], start: usize) -> Option<usize> {
+    if start >= bytes.len() || !matches!(bytes[start], b'e' | b'E') {
+        return None;
+    }
+
+    let mut end = start + 1;
+    if end < bytes.len() && (bytes[end] == b'+' || bytes[end] == b'-') {
+        end += 1;
+    }
+
+    let digits_start = end;
+    while end < bytes.len() && bytes[end].is_ascii_digit() {
+        end += 1;
+    }
+
+    (end > digits_start).then_some(end)
+}
+
+/// Multiplier for the scale suffix that `tail` starts with, or 1 when `tail`
+/// is a bare unit such as `Ohm`.
+fn scale_of(tail: &str) -> f64 {
+    let upper = tail.trim().to_ascii_uppercase();
+    for (suffix, multiplier) in SUFFIXES {
+        if upper.starts_with(suffix) {
+            return *multiplier;
+        }
+    }
+    1.0
 }
 
 pub fn format_value(value: f64) -> String {
@@ -54,9 +113,9 @@ pub fn format_value(value: f64) -> String {
     }
 
     let abs_value = value.abs();
-    for (threshold, suffix) in FORMAT_TABLE {
+    for (threshold, divisor, suffix) in FORMAT_TABLE {
         if abs_value >= threshold * 0.9999 {
-            let scaled = value / threshold;
+            let scaled = value / divisor;
             if scaled == scaled.trunc() {
                 return format!("{}{}", scaled as i64, suffix);
             }
@@ -84,12 +143,10 @@ fn format_significant(value: f64, digits: i32) -> String {
         return "0".to_string();
     }
 
-    let abs_value = value.abs();
-    let digits_before_decimal = if abs_value >= 1.0 {
-        abs_value.log10().floor() as i32 + 1
-    } else {
-        0
-    };
-    let decimals = (digits - digits_before_decimal).max(0) as usize;
+    // Significant digits, not decimal places: the unsuffixed band now reaches
+    // down to 0.001, where a fixed decimal count would silently drop precision
+    // (0.0012345 would round to 0.0012).
+    let exponent = value.abs().log10().floor() as i32;
+    let decimals = (digits - 1 - exponent).max(0) as usize;
     trim_float(format!("{value:.decimals$}"))
 }

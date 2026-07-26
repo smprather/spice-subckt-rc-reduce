@@ -12,3 +12,7 @@ path = "src/lib.rs"
 [[bin]]
 name = "spice_subckt_rc_reduce"
 path = "src/main.rs"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -66,7 +66,7 @@ fn parses_four_port_x_instance_as_fet_nodes() {
     fs::write(
         &path,
         ".SUBCKT cell d g s b\n\
-         X1 d g s b W=1U L=100N\n\
+         X1 d g s b nch_mac W=1U L=100N\n\
          .ENDS cell\n",
     )
     .unwrap();
@@ -189,4 +189,118 @@ fn passthrough_roundtrip() {
     assert_eq!(subckt.ports, ["VDD", "VSS", "IN", "OUT"]);
     assert_eq!(subckt.elements[0].element_type, "M");
     assert!(subckt.elements[0].raw_line.contains("PMOS"));
+}
+
+#[test]
+fn protects_nodes_of_element_types_without_a_known_node_count() {
+    // A transmission line's nodes must be recognised, otherwise reduction
+    // eliminates them and leaves the T line pointing at nothing.
+    let path = temp_file("tline.subckt");
+    fs::write(
+        &path,
+        ".SUBCKT cell in out\n\
+         T1 n1 0 nt 0 Z0=50 TD=1n\n\
+         Wsw n2 n3 vsense sw_mod\n\
+         .ENDS cell\n",
+    )
+    .unwrap();
+
+    let sf = parse_file(path).unwrap();
+    let elements = &sf.subcircuits[0].elements;
+    assert_eq!(elements[0].nodes, ["n1", "0", "nt", "0"]);
+    assert_eq!(elements[1].nodes, ["n2", "n3"]);
+}
+
+#[test]
+fn unknown_element_types_protect_their_leading_tokens() {
+    let path = temp_file("unknown-element.subckt");
+    fs::write(
+        &path,
+        ".SUBCKT cell in out\n\
+         Yexotic n1 n2 n3 mymodel param=1\n\
+         .ENDS cell\n",
+    )
+    .unwrap();
+
+    let sf = parse_file(path).unwrap();
+    let nodes = &sf.subcircuits[0].elements[0].nodes;
+    assert!(nodes.contains(&"n1".to_string()));
+    assert!(nodes.contains(&"n2".to_string()));
+    assert!(nodes.contains(&"n3".to_string()));
+}
+
+#[test]
+fn dot_directives_inside_a_subcircuit_contribute_no_nodes() {
+    let path = temp_file("dot-directive.subckt");
+    fs::write(
+        &path,
+        ".SUBCKT cell in out\n\
+         .PARAM rval=100\n\
+         R1 in out rval_is_not_a_node\n\
+         .ENDS cell\n",
+    )
+    .unwrap();
+
+    let sf = parse_file(path).unwrap();
+    assert!(sf.subcircuits[0].elements[0].nodes.is_empty());
+}
+
+#[test]
+fn three_port_x_instance_with_fet_params_keeps_its_model_out_of_nodes() {
+    let path = temp_file("three-port-x-w.subckt");
+    fs::write(
+        &path,
+        ".SUBCKT cell a b c\n\
+         XU1 a b c INV W=1U\n\
+         XU2 a b c INV\n\
+         .ENDS cell\n",
+    )
+    .unwrap();
+
+    let sf = parse_file(path).unwrap();
+    assert_eq!(sf.subcircuits[0].elements[0].nodes, ["a", "b", "c"]);
+    assert_eq!(sf.subcircuits[0].elements[1].nodes, ["a", "b", "c"]);
+}
+
+#[test]
+fn comments_inside_a_subcircuit_are_preserved() {
+    let path = temp_file("subckt-comments.subckt");
+    fs::write(
+        &path,
+        ".SUBCKT cell in out\n\
+         * mid node is n1\n\
+         R1 in out 100\n\
+         .ENDS cell\n",
+    )
+    .unwrap();
+
+    let sf = parse_file(path).unwrap();
+    let out = temp_file("subckt-comments-out.subckt");
+    write_file(&sf, &out).unwrap();
+    assert!(
+        fs::read_to_string(out)
+            .unwrap()
+            .contains("* mid node is n1")
+    );
+}
+
+#[test]
+fn a_subcircuit_without_ends_is_kept_and_reported() {
+    let path = temp_file("no-ends.subckt");
+    fs::write(&path, ".SUBCKT cell in out\nR1 in out 100\n").unwrap();
+
+    let sf = parse_file(path).unwrap();
+    assert_eq!(sf.subcircuits.len(), 1);
+    assert_eq!(sf.subcircuits[0].name, "cell");
+    assert!(sf.warnings.iter().any(|w| w.contains("no .ENDS")));
+}
+
+#[test]
+fn an_unreadable_rc_value_is_reported() {
+    let path = temp_file("bad-rc.subckt");
+    fs::write(&path, ".SUBCKT cell in out\nR1 in out {expr}\n.ENDS cell\n").unwrap();
+
+    let sf = parse_file(path).unwrap();
+    assert_eq!(sf.subcircuits[0].elements[0].value, None);
+    assert!(sf.warnings.iter().any(|w| w.contains("R1")));
 }

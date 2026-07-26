@@ -35,17 +35,37 @@ fn cli_accepts_argparse_compatible_forms() {
     assert!(status.success());
     assert!(out.exists());
 
+    // A value starting with '-' is consumed as the option's value, not
+    // mistaken for another option. Negative thresholds are then rejected on
+    // their own merits, which is what the error text confirms.
     let out = temp_file("cli-negative.subckt");
-    let status = Command::new(env!("CARGO_BIN_EXE_spice_subckt_rc_reduce"))
+    let result = Command::new(env!("CARGO_BIN_EXE_spice_subckt_rc_reduce"))
         .arg(testdata("rc_pi.subckt"))
         .arg("-o")
         .arg(&out)
         .arg("--tau")
         .arg("-1e-12")
-        .status()
+        .output()
         .unwrap();
-    assert!(status.success());
-    assert!(out.exists());
+    assert!(!result.status.success());
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    assert!(stderr.contains("--tau must not be negative"), "{stderr}");
+}
+
+#[test]
+fn cli_rejects_non_numeric_thresholds() {
+    let out = temp_file("cli-nan.subckt");
+    let result = Command::new(env!("CARGO_BIN_EXE_spice_subckt_rc_reduce"))
+        .arg(testdata("rc_pi.subckt"))
+        .arg("-o")
+        .arg(&out)
+        .arg("--tau")
+        .arg("nan")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    assert!(stderr.contains("--tau must be a number"), "{stderr}");
 }
 
 #[test]
@@ -57,8 +77,8 @@ fn cli_defaults_power_and_ground_ports_to_auto() {
         ".SUBCKT cell VDD VSS IN OUT\n\
          Rvdd VDD vdd_int 1\n\
          Rvss VSS vss_int 1\n\
-         Xmp OUT IN VDD vdd_int W=1U L=100N\n\
-         Xmn OUT IN VSS vss_int W=1U L=100N\n\
+         Xmp OUT IN VDD vdd_int pmos W=1U L=100N\n\
+         Xmn OUT IN VSS vss_int nmos W=1U L=100N\n\
          Cvdd IN VDD 1P\n\
          .ENDS cell\n",
     )
@@ -230,4 +250,279 @@ fn ports_are_preserved() {
         reduce_merge(&mut graph, 0.0);
         assert!(original_ports.is_subset(&graph.nodes));
     }
+}
+
+/// Runs the binary over `netlist` and returns the reduced text.
+fn reduce_text(name: &str, netlist: &str, extra: &[&str]) -> String {
+    let input = temp_file(&format!("{name}-in.subckt"));
+    let output = temp_file(&format!("{name}-out.subckt"));
+    fs::write(&input, netlist).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_spice_subckt_rc_reduce"))
+        .arg(&input)
+        .arg("-o")
+        .arg(&output)
+        .args(extra)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    fs::read_to_string(output).unwrap()
+}
+
+#[test]
+fn cli_protects_ground_without_detectable_supply_ports() {
+    // No transistors means no auto-detected supplies, but net 0 must still be
+    // treated as ground rather than as an ordinary eliminable node.
+    let text = reduce_text(
+        "ground",
+        ".SUBCKT amp in out\n\
+         R1 in n1 100\n\
+         C1 n1 0 1f\n\
+         R2 n1 out 100\n\
+         Rsub 0 sub 1\n\
+         Csub sub 0 1f\n\
+         .ENDS amp\n",
+        &[],
+    );
+
+    for line in text.lines().filter(|l| l.starts_with(['R', 'C'])) {
+        let nodes: Vec<&str> = line.split_whitespace().skip(1).take(2).collect();
+        assert_ne!(nodes[0], nodes[1], "self loop in output: {line}");
+    }
+}
+
+#[test]
+fn cli_keeps_nodes_used_by_a_transmission_line() {
+    let text = reduce_text(
+        "tline",
+        ".SUBCKT amp in out\n\
+         R1 in n1 100\n\
+         C1 n1 0 1f\n\
+         R2 n1 out 100\n\
+         T1 n1 0 nt 0 Z0=50 TD=1n\n\
+         .ENDS amp\n",
+        &[],
+    );
+
+    assert!(text.contains("T1 n1 0 nt 0"));
+    let referenced_elsewhere = text
+        .lines()
+        .filter(|l| l.starts_with(['R', 'C']))
+        .any(|l| l.split_whitespace().skip(1).take(2).any(|n| n == "n1"));
+    assert!(referenced_elsewhere, "n1 was eliminated:\n{text}");
+}
+
+#[test]
+fn cli_preserves_comments_and_original_element_order() {
+    let text = reduce_text(
+        "order",
+        ".SUBCKT amp in out\n\
+         * mid node commentary\n\
+         R1 in n1 100\n\
+         C1 n1 0 1p\n\
+         R2 n1 out 100\n\
+         .ENDS amp\n",
+        &[],
+    );
+
+    assert!(text.contains("* mid node commentary"));
+    let r1 = text.find("R1 ").expect("R1 kept");
+    let c1 = text.find("C1 ").expect("C1 kept");
+    let r2 = text.find("R2 ").expect("R2 kept");
+    assert!(r1 < c1 && c1 < r2, "element order churned:\n{text}");
+}
+
+#[test]
+fn cli_reports_an_unreadable_rc_value() {
+    let input = temp_file("badvalue-in.subckt");
+    let output = temp_file("badvalue-out.subckt");
+    fs::write(
+        &input,
+        ".SUBCKT amp in out\nR1 in n1 {expr}\nR2 n1 out 100\n.ENDS amp\n",
+    )
+    .unwrap();
+
+    let result = Command::new(env!("CARGO_BIN_EXE_spice_subckt_rc_reduce"))
+        .arg(&input)
+        .arg("-o")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    assert!(stderr.contains("R1"), "{stderr}");
+}
+
+#[test]
+fn parallel_reduction_matches_sequential_byte_for_byte() {
+    // Subcircuits share no state, so worker count must not change the result.
+    let mut netlist = String::new();
+    for cell in 0..8 {
+        netlist.push_str(&format!(".SUBCKT cell{cell} in out\n"));
+        let mut prev = "in".to_string();
+        for seg in 0..40 {
+            netlist.push_str(&format!("R{seg} {prev} n{seg} {}\n", 10 + seg));
+            netlist.push_str(&format!("C{seg} n{seg} 0 1f\n"));
+            prev = format!("n{seg}");
+        }
+        netlist.push_str(&format!("Rend {prev} out 10\n.ENDS cell{cell}\n"));
+    }
+
+    let input = temp_file("jobs-in.subckt");
+    fs::write(&input, &netlist).unwrap();
+
+    let mut outputs = Vec::new();
+    for jobs in ["1", "2", "8"] {
+        let output = temp_file(&format!("jobs-{jobs}.subckt"));
+        let result = Command::new(env!("CARGO_BIN_EXE_spice_subckt_rc_reduce"))
+            .arg(&input)
+            .arg("-o")
+            .arg(&output)
+            .arg("--jobs")
+            .arg(jobs)
+            .arg("--tau")
+            .arg("1e-9")
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        outputs.push(fs::read_to_string(&output).unwrap());
+    }
+
+    assert_eq!(outputs[0], outputs[1]);
+    assert_eq!(outputs[0], outputs[2]);
+    assert!(outputs[0].matches(".SUBCKT").count() == 8);
+}
+
+#[test]
+fn cli_rejects_a_zero_job_count() {
+    let result = Command::new(env!("CARGO_BIN_EXE_spice_subckt_rc_reduce"))
+        .arg(testdata("rc_pi.subckt"))
+        .arg("-o")
+        .arg(temp_file("jobs-zero.subckt"))
+        .arg("--jobs=0")
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    assert!(
+        stderr.contains("--jobs must be a positive integer"),
+        "{stderr}"
+    );
+}
+
+fn cell_netlist(prefix: &str, cells: usize) -> String {
+    let mut text = String::new();
+    for cell in 0..cells {
+        text.push_str(&format!(".SUBCKT {prefix}_{cell} A Y VDD VSS\n"));
+        let mut prev = "A".to_string();
+        for seg in 0..10 {
+            text.push_str(&format!("R{seg} {prev} n{seg} {}\n", 5 + seg));
+            text.push_str(&format!("C{seg} n{seg} VSS 0.4f\n"));
+            prev = format!("n{seg}");
+        }
+        text.push_str(&format!("Rend {prev} Y 5\n"));
+        text.push_str("XM1 Y A VDD VDD pch_mac W=1U L=30N\n");
+        text.push_str(&format!(".ENDS {prefix}_{cell}\n"));
+    }
+    text
+}
+
+#[test]
+fn reduces_many_files_in_one_invocation() {
+    let dir = temp_file("batch-in");
+    let out = temp_file("batch-out");
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&out);
+    fs::create_dir_all(&dir).unwrap();
+
+    for file in 0..4 {
+        fs::write(
+            dir.join(format!("lib{file}.subckt")),
+            cell_netlist(&format!("c{file}"), 5),
+        )
+        .unwrap();
+    }
+
+    let inputs: Vec<_> = (0..4).map(|f| dir.join(format!("lib{f}.subckt"))).collect();
+    let result = Command::new(env!("CARGO_BIN_EXE_spice_subckt_rc_reduce"))
+        .args(&inputs)
+        .arg("--output-dir")
+        .arg(&out)
+        .arg("--tau")
+        .arg("1e-11")
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+
+    for file in 0..4 {
+        let text = fs::read_to_string(out.join(format!("lib{file}.subckt"))).unwrap();
+        assert_eq!(text.matches(".SUBCKT").count(), 5);
+        assert!(text.contains("XM1"));
+    }
+}
+
+#[test]
+fn a_bad_file_does_not_abandon_the_rest_of_the_batch() {
+    let dir = temp_file("batch-mixed-in");
+    let out = temp_file("batch-mixed-out");
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&out);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("good.subckt"), cell_netlist("g", 2)).unwrap();
+    fs::write(dir.join("bad.subckt"), "not a netlist\n").unwrap();
+
+    let result = Command::new(env!("CARGO_BIN_EXE_spice_subckt_rc_reduce"))
+        .arg(dir.join("bad.subckt"))
+        .arg(dir.join("good.subckt"))
+        .arg("--output-dir")
+        .arg(&out)
+        .output()
+        .unwrap();
+
+    assert!(!result.status.success(), "batch with a bad file must fail");
+    assert!(out.join("good.subckt").exists(), "good file still written");
+}
+
+#[test]
+fn refuses_to_overwrite_inputs_and_mixed_output_flags() {
+    let dir = temp_file("batch-guard-in");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("cell.subckt");
+    fs::write(&input, cell_netlist("g", 1)).unwrap();
+
+    let overwrite = Command::new(env!("CARGO_BIN_EXE_spice_subckt_rc_reduce"))
+        .arg(&input)
+        .arg("--output-dir")
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(!overwrite.status.success());
+    assert!(
+        String::from_utf8_lossy(&overwrite.stderr).contains("would overwrite the input"),
+        "{}",
+        String::from_utf8_lossy(&overwrite.stderr)
+    );
+
+    let both = Command::new(env!("CARGO_BIN_EXE_spice_subckt_rc_reduce"))
+        .arg(&input)
+        .arg("-o")
+        .arg(temp_file("guard.subckt"))
+        .arg("--output-dir")
+        .arg(temp_file("guard-dir"))
+        .output()
+        .unwrap();
+    assert!(!both.status.success());
+
+    let many_with_single_output = Command::new(env!("CARGO_BIN_EXE_spice_subckt_rc_reduce"))
+        .arg(&input)
+        .arg(&input)
+        .arg("-o")
+        .arg(temp_file("guard2.subckt"))
+        .output()
+        .unwrap();
+    assert!(!many_with_single_output.status.success());
+    assert!(
+        String::from_utf8_lossy(&many_with_single_output.stderr).contains("--output-dir"),
+        "error should point at --output-dir"
+    );
 }

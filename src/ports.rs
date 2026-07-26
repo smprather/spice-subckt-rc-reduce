@@ -1,35 +1,56 @@
 use crate::parser::{Element, Subcircuit};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Nodes grouped by the nets that resistors short together. Building this walks
+/// every element, so callers that need both queries should build it once and
+/// reuse it rather than paying for two passes.
+pub struct ResistorShorts {
+    uf: UnionFind,
+}
+
+impl ResistorShorts {
+    pub fn new(subckt: &Subcircuit) -> Self {
+        Self {
+            uf: build_resistor_short_union(subckt),
+        }
+    }
+
+    pub fn body_connected_ports(&mut self, subckt: &Subcircuit) -> BTreeSet<String> {
+        let body_roots: BTreeSet<String> = subckt
+            .elements
+            .iter()
+            .filter_map(fet_body_node)
+            .map(|node| self.uf.find(&node))
+            .collect();
+
+        subckt
+            .ports
+            .iter()
+            .filter(|port| body_roots.contains(&self.uf.find(port)))
+            .cloned()
+            .collect()
+    }
+
+    pub fn nodes_shorted_to(&mut self, ports: &BTreeSet<String>) -> BTreeSet<String> {
+        let port_roots: BTreeSet<String> = ports.iter().map(|port| self.uf.find(port)).collect();
+
+        self.uf
+            .nodes()
+            .into_iter()
+            .filter(|node| port_roots.contains(&self.uf.find(node)))
+            .collect()
+    }
+}
+
 pub fn detect_body_connected_ports(subckt: &Subcircuit) -> BTreeSet<String> {
-    let mut uf = build_resistor_short_union(subckt);
-
-    let body_roots: BTreeSet<String> = subckt
-        .elements
-        .iter()
-        .filter_map(fet_body_node)
-        .map(|node| uf.find(&node))
-        .collect();
-
-    subckt
-        .ports
-        .iter()
-        .filter(|port| body_roots.contains(&uf.find(port)))
-        .cloned()
-        .collect()
+    ResistorShorts::new(subckt).body_connected_ports(subckt)
 }
 
 pub fn detect_resistor_shorted_nodes(
     subckt: &Subcircuit,
     ports: &BTreeSet<String>,
 ) -> BTreeSet<String> {
-    let mut uf = build_resistor_short_union(subckt);
-    let port_roots: BTreeSet<String> = ports.iter().map(|port| uf.find(port)).collect();
-
-    uf.nodes()
-        .into_iter()
-        .filter(|node| port_roots.contains(&uf.find(node)))
-        .collect()
+    ResistorShorts::new(subckt).nodes_shorted_to(ports)
 }
 
 fn build_resistor_short_union(subckt: &Subcircuit) -> UnionFind {
@@ -59,6 +80,9 @@ fn fet_body_node(elem: &Element) -> Option<String> {
     }
 }
 
+/// Body node of an `X` instance that looks like a FET wrapper: four nodes plus
+/// the subcircuit name, in drain/gate/source/body order. Anything else is a
+/// plain subcircuit instance with no body node to report.
 fn x_fet_body_node(raw_line: &str) -> Option<String> {
     let tokens: Vec<&str> = raw_line.split_whitespace().collect();
     let rest = tokens.get(1..)?;
@@ -67,27 +91,8 @@ fn x_fet_body_node(raw_line: &str) -> Option<String> {
         .position(|token| token.contains('='))
         .unwrap_or(rest.len());
     let non_param = &rest[..param_start];
-    let params = &rest[param_start..];
 
-    match non_param.len() {
-        4 if params.is_empty() || has_fet_params(params) => Some(non_param[3].to_string()),
-        5 => Some(non_param[3].to_string()),
-        _ => None,
-    }
-}
-
-fn has_fet_params(tokens: &[&str]) -> bool {
-    tokens.iter().any(|token| {
-        let key = token
-            .split_once('=')
-            .map(|(key, _)| key)
-            .unwrap_or(token)
-            .to_ascii_uppercase();
-        matches!(
-            key.as_str(),
-            "W" | "L" | "AD" | "AS" | "PD" | "PS" | "NRD" | "NRS" | "NF"
-        )
-    })
+    (non_param.len() == 5).then(|| non_param[3].to_string())
 }
 
 #[derive(Default)]
@@ -102,15 +107,26 @@ impl UnionFind {
             .or_insert_with(|| value.to_string());
     }
 
+    /// Iterative so a long resistor-shorted chain cannot overflow the stack,
+    /// with the walked path compressed onto the root.
     fn find(&mut self, value: &str) -> String {
         self.add(value);
-        let parent = self.parent[value].clone();
-        if parent == value {
-            return parent;
+
+        let mut root = value.to_string();
+        loop {
+            let parent = &self.parent[&root];
+            if *parent == root {
+                break;
+            }
+            root = parent.clone();
         }
 
-        let root = self.find(&parent);
-        self.parent.insert(value.to_string(), root.clone());
+        let mut current = value.to_string();
+        while current != root {
+            let parent = self.parent.insert(current, root.clone());
+            current = parent.expect("node was added before walking");
+        }
+
         root
     }
 

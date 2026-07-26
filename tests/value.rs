@@ -54,3 +54,81 @@ fn formats_values() {
         assert!((result - value).abs() <= tol);
     }
 }
+
+#[test]
+fn parses_values_carrying_unit_text() {
+    // SPICE ignores whatever follows the scale suffix, so unit-tagged values
+    // must not silently fail to parse.
+    approx(parse_value("1.5pF").unwrap(), 1.5e-12);
+    approx(parse_value("1.5PF").unwrap(), 1.5e-12);
+    approx(parse_value("10nH").unwrap(), 10e-9);
+    approx(parse_value("1kohm").unwrap(), 1e3);
+    approx(parse_value("2.2uF").unwrap(), 2.2e-6);
+    approx(parse_value("50ohm").unwrap(), 50.0);
+    approx(parse_value("1.5megohm").unwrap(), 1.5e6);
+    approx(parse_value("3mil").unwrap(), 3.0 * 25.4e-6);
+    // A bare F is femto, matching SPICE, not farads.
+    approx(parse_value("10F").unwrap(), 10e-15);
+}
+
+#[test]
+fn parses_exponents_without_mistaking_them_for_suffixes() {
+    approx(parse_value("1e-12").unwrap(), 1e-12);
+    approx(parse_value("1E12").unwrap(), 1e12);
+    approx(parse_value("2.5e+3").unwrap(), 2.5e3);
+    approx(parse_value("-1.5e-9").unwrap(), -1.5e-9);
+    approx(parse_value(".5").unwrap(), 0.5);
+    // A trailing 'e' with no digits is unit text, not an exponent.
+    approx(parse_value("5eV").unwrap(), 5.0);
+}
+
+#[test]
+fn still_rejects_values_with_no_number() {
+    assert!(parse_value("res_mod").is_err());
+    assert!(parse_value("{expr}").is_err());
+    assert!(parse_value(".").is_err());
+    assert!(parse_value("-").is_err());
+}
+
+#[test]
+fn never_emits_the_ambiguous_milli_suffix() {
+    // SPICE reads M as milli but most engineers and some simulators read it as
+    // mega, and case-insensitivity means m cannot disambiguate. Plain decimals
+    // are used across the whole milli decade instead.
+    assert_eq!(format_value(0.6), "0.6");
+    assert_eq!(format_value(1.2), "1.2");
+    assert_eq!(format_value(0.001), "0.001");
+    assert_eq!(format_value(0.0999), "0.0999");
+    assert_eq!(format_value(-0.6), "-0.6");
+    assert_eq!(format_value(999.0), "999");
+
+    for value in [0.6, 1.2, 0.001, 0.0015, 0.25, 999.0, -0.6, 0.0012345] {
+        let text = format_value(value);
+        assert!(
+            !text.to_ascii_uppercase().ends_with('M'),
+            "{value} formatted as {text}"
+        );
+    }
+
+    // Just below the band, micro is unambiguous and still used.
+    assert_eq!(format_value(0.0005), "500U");
+}
+
+#[test]
+fn keeps_four_significant_digits_below_one() {
+    assert_eq!(format_value(0.0012345), "0.001234");
+    assert_eq!(format_value(0.12345), "0.1235");
+    assert_eq!(format_value(1.2345), "1.234");
+}
+
+#[test]
+fn formatted_values_round_trip() {
+    for value in [
+        0.6, 1.2, 0.001, 0.0012345, 0.25, 999.0, 1e3, 1e6, 4.7e-12, 1e-15, 25.4e-6, 1e12,
+    ] {
+        let text = format_value(value);
+        let back = parse_value(&text).unwrap();
+        let tol = value.abs() * 1e-3;
+        assert!((back - value).abs() <= tol, "{value} -> {text} -> {back}");
+    }
+}

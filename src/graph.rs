@@ -108,21 +108,6 @@ impl RcGraph {
         Some(elem)
     }
 
-    pub fn remove_node(&mut self, node: &str) {
-        let element_names: Vec<String> = self
-            .adjacency
-            .get(node)
-            .map(|adj| adj.iter().cloned().collect())
-            .unwrap_or_default();
-        for name in element_names {
-            self.remove_element(&name);
-        }
-        self.nodes.remove(node);
-        self.adjacency.remove(node);
-        self.port_nodes.remove(node);
-        self.ground_nodes.remove(node);
-    }
-
     pub fn neighbors(&self, node: &str) -> BTreeSet<String> {
         let mut result = BTreeSet::new();
         for name in self.adjacency.get(node).into_iter().flatten() {
@@ -143,35 +128,59 @@ impl RcGraph {
         self.adjacency.get(node).map(BTreeSet::len).unwrap_or(0)
     }
 
-    pub fn elements_at(&self, node: &str) -> Vec<RcElement> {
+    /// Borrowed view of the elements incident to a node. Callers that only read
+    /// values should use this rather than the cloning variants below: an
+    /// `RcElement` owns four strings and a param map, so cloning one per
+    /// incident element per visit dominates the reduction loop.
+    pub fn iter_elements_at(&self, node: &str) -> impl Iterator<Item = &RcElement> {
         self.adjacency
             .get(node)
             .into_iter()
             .flatten()
-            .filter_map(|name| self.elements.get(name).cloned())
-            .collect()
+            .filter_map(|name| self.elements.get(name))
+    }
+
+    pub fn iter_of_type_at<'a>(
+        &'a self,
+        node: &str,
+        etype: &'a str,
+    ) -> impl Iterator<Item = &'a RcElement> {
+        self.iter_elements_at(node)
+            .filter(move |elem| elem.etype == etype)
+    }
+
+    pub fn elements_at(&self, node: &str) -> Vec<RcElement> {
+        self.iter_elements_at(node).cloned().collect()
     }
 
     pub fn resistors_at(&self, node: &str) -> Vec<RcElement> {
-        self.elements_at(node)
-            .into_iter()
-            .filter(|elem| elem.etype == "R")
-            .collect()
+        self.iter_of_type_at(node, "R").cloned().collect()
     }
 
     pub fn capacitors_at(&self, node: &str) -> Vec<RcElement> {
-        self.elements_at(node)
-            .into_iter()
-            .filter(|elem| elem.etype == "C")
-            .collect()
+        self.iter_of_type_at(node, "C").cloned().collect()
     }
 
     pub fn total_capacitance_at(&self, node: &str) -> f64 {
-        self.capacitors_at(node).iter().map(|elem| elem.value).sum()
+        self.iter_of_type_at(node, "C").map(|elem| elem.value).sum()
     }
 
     pub fn is_internal(&self, node: &str) -> bool {
         !self.port_nodes.contains(node) && !self.ground_nodes.contains(node)
+    }
+
+    pub fn is_ground(&self, node: &str) -> bool {
+        self.ground_nodes.contains(node)
+    }
+
+    /// The net that redistributed capacitance is tied to. Prefers SPICE's
+    /// global ground `0` when it is in play, otherwise the first known ground
+    /// net, so a design using only `VSS` never gains a phantom `0` net.
+    pub fn ground_reference(&self) -> Option<&str> {
+        if self.ground_nodes.contains("0") {
+            return Some("0");
+        }
+        self.ground_nodes.first().map(String::as_str)
     }
 
     pub fn new_name(&mut self, prefix: &str) -> String {
@@ -184,9 +193,18 @@ impl RcGraph {
         name
     }
 
+    /// Elements joining two nodes. Scans whichever endpoint has fewer incident
+    /// elements: a ground net carries an edge to nearly every node, so scanning
+    /// it once per neighbour would make callers quadratic in the net count.
     pub fn elements_between(&self, node_a: &str, node_b: &str) -> Vec<RcElement> {
+        let scan = if self.degree(node_a) <= self.degree(node_b) {
+            node_a
+        } else {
+            node_b
+        };
+
         self.adjacency
-            .get(node_a)
+            .get(scan)
             .into_iter()
             .flatten()
             .filter_map(|name| self.elements.get(name))
@@ -303,6 +321,11 @@ pub fn from_subcircuit(subckt: &Subcircuit, ground_names: Option<BTreeSet<String
     }
 
     for elem in &subckt.elements {
+        // Comments and blank lines are carried by the subcircuit, not the graph.
+        if elem.is_text_only() {
+            continue;
+        }
+
         if matches!(elem.element_type.as_str(), "R" | "C")
             && let Some(value) = elem.value
         {
@@ -328,27 +351,48 @@ pub fn from_subcircuit(subckt: &Subcircuit, ground_names: Option<BTreeSet<String
     graph
 }
 
+/// Rebuilds a subcircuit, keeping the original line order so a reduced netlist
+/// diffs cleanly against its source. Surviving elements stay put with updated
+/// values, eliminated ones drop out, and elements the reduction created are
+/// appended.
 pub fn to_subcircuit(graph: &RcGraph, original: &Subcircuit) -> Subcircuit {
     let mut elements = Vec::new();
+    let mut emitted: BTreeSet<&str> = BTreeSet::new();
 
-    for elem in graph.elements.values() {
-        elements.push(Element {
-            name: elem.name.clone(),
-            element_type: elem.etype.clone(),
-            nodes: vec![elem.node_a.clone(), elem.node_b.clone()],
-            value: Some(elem.value),
-            model: elem.model.clone(),
-            params: elem.params.clone(),
-            raw_line: String::new(),
-        });
+    for elem in &original.elements {
+        let is_rc = matches!(elem.element_type.as_str(), "R" | "C") && elem.value.is_some();
+        if !is_rc {
+            elements.push(elem.clone());
+            continue;
+        }
+        if let Some(reduced) = graph.elements.get(&elem.name) {
+            emitted.insert(elem.name.as_str());
+            elements.push(to_element(reduced));
+        }
     }
 
-    elements.extend(graph.passthrough_elements.iter().cloned());
+    for elem in graph.elements.values() {
+        if !emitted.contains(elem.name.as_str()) {
+            elements.push(to_element(elem));
+        }
+    }
 
     Subcircuit {
         name: original.name.clone(),
         ports: original.ports.clone(),
         elements,
         raw_params: original.raw_params.clone(),
+    }
+}
+
+fn to_element(elem: &RcElement) -> Element {
+    Element {
+        name: elem.name.clone(),
+        element_type: elem.etype.clone(),
+        nodes: vec![elem.node_a.clone(), elem.node_b.clone()],
+        value: Some(elem.value),
+        model: elem.model.clone(),
+        params: elem.params.clone(),
+        raw_line: String::new(),
     }
 }
