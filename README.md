@@ -237,6 +237,43 @@ C1 n1 0 1.5pF
   after the SPICE scale suffix is ignored. As in SPICE, a bare `F` means femto.
 - `MEG` is megohms; `M` on input is milli.
 
+## What is conserved
+
+**Switched charge at every port is preserved.** That is the quantity that sets
+dynamic power (`P = alpha*C*V^2*f`), so cell characterisation power results are
+not affected by reduction.
+
+Measured on the sky130 HD library by ramping each port to VDD in turn with the
+others held at 0 and integrating the driver current, original versus reduced:
+
+| | measurements | worst error |
+|---|---|---|
+| `--tau 1e-14` | 191 ports / 25 cells | **2.7e-04** |
+| `--tau 1e-14 --short-body-to-rail` | 191 ports / 25 cells | **2.7e-04** |
+
+That residual is transient-integration tolerance, not a modelling difference.
+Body shorting adds none of its own.
+
+Re-run it on your own cells with:
+
+```
+validation/charge_conservation.py --binary target/release/spice_subckt_rc_reduce \
+    cells/*.pex_rc.spice
+```
+
+### Why total lumped capacitance is the wrong metric
+
+Summing capacitor values before and after can show a drop — up to 5% on one
+sky130 cell. That is not lost charge. Reduction merges nodes, and capacitance
+between two nodes that end up equipotential stores no charge and draws no
+switching current. TICER weights each redistributed share by conductance, so
+the part of a node's capacitance that "belongs to" a neighbour it is already
+tied to correctly contributes nothing.
+
+Forcing the lumped total to be conserved would make power results *worse*, not
+better: it would re-add capacitance that is never actually switched, biasing
+dynamic power high.
+
 ## Output guarantees
 
 - **Comments and blank lines inside a `.SUBCKT` are preserved.**

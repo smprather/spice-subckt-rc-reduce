@@ -170,11 +170,20 @@ silently blocks reduction, so it must always warn. Real sky130 extraction does
 hit this: `res_generic_m5` resistors carry `w=`/`l=` geometry with no `R=`, so
 their value is only knowable from the model.
 
-Total netlist capacitance is deliberately *not* an invariant. When a node is
-eliminated, the share of its capacitance assigned to a neighbour it was already
-coupled to lands on a single net and stores no charge, so it is dropped rather
-than emitted as a self-loop. Worst observed drop across the sky130 library is
-5%. Capacitance seen at surviving signal nodes is preserved.
+The conserved quantity is **switched charge at the ports**, not total lumped
+capacitance. Summing capacitor values can show up to a 5% drop on real cells;
+that is capacitance between nodes the reduction made equipotential, which
+stores no charge. Measured across 191 ports of 25 sky130 cells, the driver
+charge error is at most 2.7e-04 with or without body shorting -- integration
+tolerance, not a modelling difference.
+
+Do not "fix" the lumped total by re-adding the dropped shares. Conductance
+weighting is what makes the redistribution correct; re-adding capacitance that
+is never switched would bias dynamic power high.
+
+`validation/charge_conservation.py` re-runs that check (needs ngspice on PATH).
+Run it after any change to `eliminate_node`, capacitance redistribution, or
+body shorting.
 
 ### Performance characteristics
 
