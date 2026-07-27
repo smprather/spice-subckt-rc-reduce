@@ -1,5 +1,5 @@
 use rcreduce::graph::{RcElement, RcGraph};
-use rcreduce::ticer::{compute_tau, reduce_ticer, reduce_ticer_with_pg_tau};
+use rcreduce::ticer::{compute_tau, reduce_ticer};
 use std::collections::BTreeSet;
 
 fn graph(ports: &[&str]) -> RcGraph {
@@ -109,29 +109,6 @@ fn redistributes_capacitance() {
         .map(|elem| elem.value)
         .sum();
     approx(total_cap, 2e-12);
-}
-
-#[test]
-fn pg_tau_applies_to_power_ground_nodes() {
-    let mut g = graph(&["VDD"]);
-    g.ground_nodes.insert("VDD".to_string());
-    g.add_element(RcElement::new("R1", "R", 1000.0, "VDD", "n_pg"));
-    g.add_element(RcElement::new("C1", "C", 3e-15, "n_pg", "VDD"));
-    reduce_ticer(&mut g, 1e-12, 6);
-    assert!(g.nodes.contains("n_pg"));
-
-    let mut g = graph(&["VDD"]);
-    g.ground_nodes.insert("VDD".to_string());
-    g.add_element(RcElement::new("R1", "R", 1000.0, "VDD", "n_pg"));
-    g.add_element(RcElement::new("C1", "C", 3e-15, "n_pg", "VDD"));
-    reduce_ticer_with_pg_tau(
-        &mut g,
-        1e-12,
-        5e-12,
-        &BTreeSet::from(["n_pg".to_string()]),
-        6,
-    );
-    assert!(!g.nodes.contains("n_pg"));
 }
 
 #[test]

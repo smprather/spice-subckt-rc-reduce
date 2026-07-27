@@ -1,5 +1,5 @@
 use rcreduce::parser::parse_file;
-use rcreduce::ports::{detect_body_connected_ports, detect_resistor_shorted_nodes};
+use rcreduce::ports::{ResistorShorts, detect_body_connected_ports, short_fet_bodies_to_ports};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
@@ -67,26 +67,64 @@ fn ignores_three_port_x_instance_with_model_and_params() {
 }
 
 #[test]
-fn detects_nodes_resistor_shorted_to_selected_ports() {
-    let path = temp_file("shorted-nodes.subckt");
+fn shorts_fet_bodies_to_the_supply_port_they_are_tied_to() {
+    let path = temp_file("body-short.subckt");
     fs::write(
         &path,
-        ".SUBCKT cell VDD IN OUT\n\
-         Rvdd VDD vdd_1 1\n\
-         Rvdd2 vdd_1 vdd_2 1\n\
-         Cvdd vdd_2 IN 1P\n\
-         Rout OUT out_1 1\n\
+        ".SUBCKT cell A Y VPWR VGND VPB VNB\n\
+         Rp VPB VPB.t1 900\n\
+         Rn VNB VNB.t1 700\n\
+         XMP Y A VPWR VPB.t1 pfet W=1U L=15N\n\
+         XMN Y A VGND VNB.t1 nfet W=0.6U L=15N\n\
          .ENDS cell\n",
     )
     .unwrap();
 
     let sf = parse_file(path).unwrap();
-    let selected = BTreeSet::from(["VDD".to_string()]);
-    let nodes = detect_resistor_shorted_nodes(&sf.subcircuits[0], &selected);
-    assert!(nodes.contains("VDD"));
-    assert!(nodes.contains("vdd_1"));
-    assert!(nodes.contains("vdd_2"));
-    assert!(!nodes.contains("IN"));
-    assert!(!nodes.contains("OUT"));
-    assert!(!nodes.contains("out_1"));
+    let subckt = &sf.subcircuits[0];
+    let mut shorts = ResistorShorts::new(subckt);
+    let supplies = BTreeSet::from(["VPB".to_string(), "VNB".to_string()]);
+    let shorted = short_fet_bodies_to_ports(subckt, &mut shorts, &supplies);
+
+    let fets: Vec<_> = shorted
+        .elements
+        .iter()
+        .filter(|e| e.element_type == "X")
+        .collect();
+    assert_eq!(fets[0].nodes[3], "VPB");
+    assert_eq!(fets[1].nodes[3], "VNB");
+    // The raw line is what gets written back out, so it must move too.
+    assert!(
+        fets[0].raw_line.contains("VPWR VPB pfet"),
+        "{}",
+        fets[0].raw_line
+    );
+    assert!(
+        fets[1].raw_line.contains("VGND VNB nfet"),
+        "{}",
+        fets[1].raw_line
+    );
+    // Drain/gate/source and the model params are untouched.
+    assert_eq!(fets[0].nodes[..3], ["Y", "A", "VPWR"]);
+    assert!(fets[0].raw_line.contains("W=1U L=15N"));
+}
+
+#[test]
+fn body_shorting_leaves_bodies_with_no_supply_of_their_own_alone() {
+    let path = temp_file("body-float.subckt");
+    fs::write(
+        &path,
+        ".SUBCKT cell A Y VPWR VGND\n\
+         XMP Y A VPWR floatwell pfet W=1U L=15N\n\
+         .ENDS cell\n",
+    )
+    .unwrap();
+
+    let sf = parse_file(path).unwrap();
+    let subckt = &sf.subcircuits[0];
+    let mut shorts = ResistorShorts::new(subckt);
+    let supplies = BTreeSet::from(["VPWR".to_string(), "VGND".to_string()]);
+    let shorted = short_fet_bodies_to_ports(subckt, &mut shorts, &supplies);
+
+    assert_eq!(shorted.elements[0].nodes[3], "floatwell");
 }

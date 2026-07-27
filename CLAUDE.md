@@ -83,13 +83,39 @@ marks any subcircuit port connected to a transistor body as a supply port. Raw
 only when it has four nodes *plus* a subcircuit name (five non-param tokens) —
 `X1 d g s b nch_mac W=1U` is a FET, `XU1 a b c INV W=1U` is not.
 
-TICER uses `--pg-tau` for internal nodes on resistor-shorted power/ground
-networks, and `--tau` elsewhere. Note that `--pg-tau` is effectively inert on
-standard cells: rail nodes have R_eff around 0.15 Ω and sub-fF capacitance, so
-tau lands near 4.5e-17 and they are already eliminated by `--tau`. Sweeping it
-over six orders of magnitude on a realistic NAND2 changes nothing. It matters
-for high-resistance well/substrate networks. Do not "tune" it in response to a
-cell that is not reducing — check node protection and `--max-fill` first.
+There is no separate power/ground threshold. `--pg-tau` existed once and was
+removed after measurement: on the sky130 HD library every unprotected node has
+tau between 3e-19 and 1.2e-14, a single population six decades below any useful
+second threshold, and the extraction produces no substrate resistance ladder at
+all. Do not reintroduce it without data showing two separable tau populations.
+
+The `--tau` default of 1e-14 is also measured, not guessed. Across 437 sky130
+cells: 1e-12 leaves 45,616 nodes, 1e-14 leaves 46,555, 1e-15 leaves 50,958. The
+knee is at 1e-14; 1e-15 costs 11% of the reduction for no accuracy benefit.
+
+### Body shorting
+
+`--short-body-to-rail` (`short_fet_bodies_to_ports` in `ports.rs`) re-points
+each FET body terminal at the supply port its node is resistor-shorted to.
+Body nodes are the largest protected population in an extracted cell, so this
+is the highest-value lever: across sky130 it beats the old default on nodes and
+elements simultaneously.
+
+Two things it must keep doing:
+
+- Rewrite `raw_line` as well as `nodes`. Non-R/C elements are written back out
+  verbatim from `raw_line`, so touching only the parsed nodes changes the graph
+  but not the output file.
+- Only ever tie a body to a port the subcircuit actually declares, so the
+  rewrite cannot invent a connection to a net the cell does not have.
+
+It is an approximation and stays opt-in: it assumes bodies are rail-tied by
+construction, which is false for analog circuits that bias their wells.
+
+Note the mechanism matters — merely un-protecting a body node achieves nothing
+if the well/substrate network behind it has a high tau. On sky130 there is no
+such network so the terminal rewrite alone suffices, but the general fix is the
+rewrite, not removal of protection.
 
 ### Capacitance redistribution
 
@@ -140,7 +166,15 @@ ones, so reduced netlists diff cleanly against their source.
 
 Non-fatal parse problems go into `SpiceFile::warnings`, which `main` prints to
 stderr. An R or C whose value cannot be read becomes a passthrough — that
-silently blocks reduction, so it must always warn.
+silently blocks reduction, so it must always warn. Real sky130 extraction does
+hit this: `res_generic_m5` resistors carry `w=`/`l=` geometry with no `R=`, so
+their value is only knowable from the model.
+
+Total netlist capacitance is deliberately *not* an invariant. When a node is
+eliminated, the share of its capacitance assigned to a neighbour it was already
+coupled to lands on a single net and stores no charge, so it is dropped rather
+than emitted as a self-loop. Worst observed drop across the sky130 library is
+5%. Capacitance seen at surviving signal nodes is preserved.
 
 ### Performance characteristics
 

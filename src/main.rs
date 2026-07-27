@@ -1,8 +1,8 @@
 use rcreduce::graph::{default_ground_set, from_subcircuit, to_subcircuit};
 use rcreduce::merge::reduce_merge;
 use rcreduce::parser::{Element, Subcircuit, parse_file, write_file};
-use rcreduce::ports::ResistorShorts;
-use rcreduce::ticer::reduce_ticer_with_pg_tau;
+use rcreduce::ports::{ResistorShorts, short_fet_bodies_to_ports};
+use rcreduce::ticer::reduce_ticer;
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
@@ -18,13 +18,13 @@ struct Args {
     output_dir: Option<String>,
     algorithm: String,
     tau: f64,
-    pg_tau: f64,
     max_fill: usize,
     r_threshold: f64,
     subckt: Option<String>,
     power_ports: PortList,
     ground_ports: PortList,
     jobs: Option<usize>,
+    short_body_to_rail: bool,
     verbose: bool,
 }
 
@@ -227,8 +227,8 @@ fn reduce_all(subcircuits: &[Subcircuit], args: &Args) -> Result<Vec<Reduction>,
 fn reduce_one(subcircuits: &[Subcircuit], index: usize, args: &Args) -> Result<Reduction, String> {
     let subckt = &subcircuits[index];
 
-    // One resistor-short union serves both queries; building it walks every
-    // element, so it must not be built twice.
+    // The resistor-short union is reused for supply detection and for deciding
+    // which rail each body belongs to; building it walks every element.
     let mut shorts = ResistorShorts::new(subckt);
     let auto_ports = shorts.body_connected_ports(subckt);
     // Conventional ground names are always protected. Without them a netlist
@@ -237,16 +237,29 @@ fn reduce_one(subcircuits: &[Subcircuit], index: usize, args: &Args) -> Result<R
     let mut ground_names = default_ground_set();
     ground_names.extend(args.power_ports.resolve(&auto_ports));
     ground_names.extend(args.ground_ports.resolve(&auto_ports));
-    let pg_nodes = shorts.nodes_shorted_to(&ground_names);
+
+    // Bodies are tied to the rails only against the subcircuit's own ports, so
+    // the rewrite cannot invent a connection to a net the cell does not have.
+    let shorted;
+    let subckt = if args.short_body_to_rail {
+        let supply_ports: BTreeSet<String> = subckt
+            .ports
+            .iter()
+            .filter(|port| ground_names.contains(*port))
+            .cloned()
+            .collect();
+        shorted = short_fet_bodies_to_ports(subckt, &mut shorts, &supply_ports);
+        &shorted
+    } else {
+        subckt
+    };
 
     let mut graph = from_subcircuit(subckt, Some(ground_names));
     let nodes_before = graph.nodes.len();
     let elements_before = graph.elements.len();
 
     match args.algorithm.as_str() {
-        "ticer" => {
-            reduce_ticer_with_pg_tau(&mut graph, args.tau, args.pg_tau, &pg_nodes, args.max_fill)
-        }
+        "ticer" => reduce_ticer(&mut graph, args.tau, args.max_fill),
         "merge" => reduce_merge(&mut graph, args.r_threshold),
         _ => return Err(format!("invalid algorithm: {}", args.algorithm)),
     }
@@ -270,14 +283,14 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     let mut output = None;
     let mut output_dir = None;
     let mut algorithm = "ticer".to_string();
-    let mut tau = 1e-12;
-    let mut pg_tau = 5e-12;
+    let mut tau = 1e-14;
     let mut max_fill = 6usize;
     let mut r_threshold = 0.0;
     let mut subckt = None;
     let mut power_ports = PortList::Auto;
     let mut ground_ports = PortList::Auto;
     let mut jobs = None;
+    let mut short_body_to_rail = false;
     let mut verbose = false;
 
     let mut i = 0;
@@ -297,11 +310,6 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                     tau = value
                         .parse()
                         .map_err(|_| "--tau must be a number".to_string())?;
-                }
-                "--pg-tau" => {
-                    pg_tau = value
-                        .parse()
-                        .map_err(|_| "--pg-tau must be a number".to_string())?;
                 }
                 "--max-fill" => {
                     max_fill = value
@@ -349,12 +357,6 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                     .parse()
                     .map_err(|_| "--tau must be a number".to_string())?;
             }
-            "--pg-tau" => {
-                i += 1;
-                pg_tau = take_value(&args, i, "--pg-tau")?
-                    .parse()
-                    .map_err(|_| "--pg-tau must be a number".to_string())?;
-            }
             "--max-fill" => {
                 i += 1;
                 max_fill = take_value(&args, i, "--max-fill")?
@@ -383,6 +385,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                 i += 1;
                 ground_ports = parse_port_list(&take_value(&args, i, "--ground-ports")?)?;
             }
+            "--short-body-to-rail" => short_body_to_rail = true,
             "-v" | "--verbose" => verbose = true,
             value if value.starts_with('-') => return Err(format!("unknown option: {value}")),
             value => inputs.push(value.to_string()),
@@ -391,7 +394,6 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
     }
 
     check_threshold("--tau", tau)?;
-    check_threshold("--pg-tau", pg_tau)?;
     check_threshold("--r-threshold", r_threshold)?;
 
     if inputs.is_empty() {
@@ -417,13 +419,13 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
         output_dir,
         algorithm,
         tau,
-        pg_tau,
         max_fill,
         r_threshold,
         subckt,
         power_ports,
         ground_ports,
         jobs,
+        short_body_to_rail,
         verbose,
     })
 }
@@ -461,13 +463,13 @@ Options:
   -o, --output <FILE>       Output file (single input only)
       --output-dir <DIR>    Output directory, one file per input
   -a, --algorithm <NAME>    ticer or merge (default: ticer)
-      --tau <VALUE>         TICER elimination threshold in seconds (default: 1e-12)
-      --pg-tau <VALUE>      TICER threshold on power/ground nets (default: 5e-12)
+      --tau <VALUE>         TICER elimination threshold in seconds (default: 1e-14)
       --max-fill <N>        TICER max fill-in edges per elimination (default: 6)
       --r-threshold <R>     Merge: collapse resistors below this (default: 0, off)
       --power-ports <LIST>  auto or comma-separated port names (default: auto)
       --ground-ports <LIST> auto or comma-separated port names (default: auto)
       --subckt <NAME>       Reduce only the named subcircuit
+      --short-body-to-rail  Tie FET bodies to their supply port (digital cells)
   -j, --jobs <N>            Subcircuits reduced in parallel (default: CPUs)
   -v, --verbose             Print reduction statistics
   -h, --help                Show this message"

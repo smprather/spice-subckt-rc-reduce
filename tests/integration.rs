@@ -27,7 +27,7 @@ fn cli_accepts_argparse_compatible_forms() {
         .arg(testdata("rc_pi.subckt"))
         .arg(format!("--output={}", out.display()))
         .arg("--algorithm=merge")
-        .arg("--pg-tau=5e-12")
+        .arg("--tau=5e-12")
         .arg("--power-ports=VDD,AVDD")
         .arg("--ground-ports=VSS,AVSS")
         .status()
@@ -525,4 +525,39 @@ fn refuses_to_overwrite_inputs_and_mixed_output_flags() {
         String::from_utf8_lossy(&many_with_single_output.stderr).contains("--output-dir"),
         "error should point at --output-dir"
     );
+}
+
+#[test]
+fn short_body_to_rail_frees_body_nodes_without_changing_port_loading() {
+    let netlist = ".SUBCKT cell A Y VPWR VGND VPB VNB\n\
+         Rp VPB VPB.t1 900\n\
+         Rp2 VPB.t1 VPB.t2 900\n\
+         Rn VNB VNB.t1 700\n\
+         Ra A A.t1 40\n\
+         Cy Y VNB.t1 2f\n\
+         Cb VPB.t2 VNB 1f\n\
+         XMP Y A.t1 VPWR VPB.t2 pfet W=1U L=15N\n\
+         XMN Y A.t1 VGND VNB.t1 nfet W=0.6U L=15N\n\
+         .ENDS cell\n";
+
+    let plain = reduce_text("bodyplain", netlist, &["--tau", "1e-9"]);
+    let shorted = reduce_text(
+        "bodyshort",
+        netlist,
+        &["--tau", "1e-9", "--short-body-to-rail"],
+    );
+
+    // Bodies now name the ports directly.
+    assert!(shorted.contains("VPWR VPB pfet"), "{shorted}");
+    assert!(shorted.contains("VGND VNB nfet"), "{shorted}");
+    // And the well tap nodes they were pinning are gone.
+    assert!(!shorted.contains("VPB.t2"), "{shorted}");
+
+    let count = |t: &str, p: &str| t.lines().filter(|l| l.starts_with(p)).count();
+    assert!(
+        count(&shorted, "R") + count(&shorted, "C") <= count(&plain, "R") + count(&plain, "C"),
+        "body shorting should not add elements\nplain:\n{plain}\nshorted:\n{shorted}"
+    );
+    // Both FETs survive intact.
+    assert_eq!(count(&shorted, "X"), 2);
 }

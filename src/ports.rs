@@ -31,14 +31,13 @@ impl ResistorShorts {
             .collect()
     }
 
-    pub fn nodes_shorted_to(&mut self, ports: &BTreeSet<String>) -> BTreeSet<String> {
-        let port_roots: BTreeSet<String> = ports.iter().map(|port| self.uf.find(port)).collect();
-
-        self.uf
-            .nodes()
-            .into_iter()
-            .filter(|node| port_roots.contains(&self.uf.find(node)))
-            .collect()
+    /// The one candidate port that `node` is resistor-shorted to, if any.
+    pub fn port_shorted_to(&mut self, node: &str, candidates: &BTreeSet<String>) -> Option<String> {
+        let root = self.uf.find(node);
+        candidates
+            .iter()
+            .find(|port| self.uf.find(port) == root)
+            .cloned()
     }
 }
 
@@ -46,11 +45,52 @@ pub fn detect_body_connected_ports(subckt: &Subcircuit) -> BTreeSet<String> {
     ResistorShorts::new(subckt).body_connected_ports(subckt)
 }
 
-pub fn detect_resistor_shorted_nodes(
+/// Ties every FET body terminal directly to the supply port its node is
+/// resistor-shorted to, discarding the tap-to-body well/substrate resistance.
+///
+/// This is an approximation, not an exact transform: it assumes bodies are tied
+/// to the rails by construction, which holds for digital standard cells but not
+/// for analog circuits that rely on body effect or substrate coupling.
+///
+/// The body node is usually the single largest protected population in an
+/// extracted cell — it is held only by the device connection, so re-pointing
+/// the terminal releases it for elimination.
+pub fn short_fet_bodies_to_ports(
     subckt: &Subcircuit,
-    ports: &BTreeSet<String>,
-) -> BTreeSet<String> {
-    ResistorShorts::new(subckt).nodes_shorted_to(ports)
+    shorts: &mut ResistorShorts,
+    supply_ports: &BTreeSet<String>,
+) -> Subcircuit {
+    let mut out = subckt.clone();
+    for elem in out.elements.iter_mut() {
+        let Some(body) = fet_body_node(elem) else {
+            continue;
+        };
+        if supply_ports.contains(&body) {
+            continue;
+        }
+        let Some(rail) = shorts.port_shorted_to(&body, supply_ports) else {
+            continue;
+        };
+        retarget_body(elem, &rail);
+    }
+    out
+}
+
+/// Rewrites the body terminal in both the parsed nodes and the raw line, since
+/// non-R/C elements are written back out verbatim from `raw_line`.
+fn retarget_body(elem: &mut Element, rail: &str) {
+    const BODY: usize = 3;
+    if elem.nodes.len() <= BODY {
+        return;
+    }
+    elem.nodes[BODY] = rail.to_string();
+
+    let mut tokens: Vec<&str> = elem.raw_line.split_whitespace().collect();
+    if tokens.len() <= BODY + 1 {
+        return;
+    }
+    tokens[BODY + 1] = rail;
+    elem.raw_line = tokens.join(" ");
 }
 
 fn build_resistor_short_union(subckt: &Subcircuit) -> UnionFind {
@@ -136,9 +176,5 @@ impl UnionFind {
         if left_root != right_root {
             self.parent.insert(right_root, left_root);
         }
-    }
-
-    fn nodes(&self) -> Vec<String> {
-        self.parent.keys().cloned().collect()
     }
 }

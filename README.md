@@ -49,13 +49,13 @@ spice_subckt_rc_reduce cells/*.subckt --output-dir reduced/
 | `-o, --output <FILE>` | Output file. Single input only. | — |
 | `--output-dir <DIR>` | Output directory, one file per input. Created if absent. | — |
 | `-a, --algorithm <NAME>` | `ticer` or `merge` | `ticer` |
-| `--tau <VALUE>` | TICER elimination threshold, seconds | `1e-12` |
-| `--pg-tau <VALUE>` | TICER threshold on power/ground nets | `5e-12` |
+| `--tau <VALUE>` | TICER elimination threshold, seconds | `1e-14` |
 | `--max-fill <N>` | TICER max fill-in edges per elimination | `6` |
 | `--r-threshold <R>` | Merge: collapse resistors below this value | `0` (off) |
 | `--power-ports <LIST>` | `auto` or comma-separated port names | `auto` |
 | `--ground-ports <LIST>` | `auto` or comma-separated port names | `auto` |
 | `--subckt <NAME>` | Reduce only the named subcircuit | all |
+| `--short-body-to-rail` | Tie FET bodies to their supply port (digital cells) | off |
 | `-j, --jobs <N>` | Subcircuits reduced in parallel | CPU count |
 | `-v, --verbose` | Print reduction statistics | off |
 
@@ -73,6 +73,9 @@ spice_subckt_rc_reduce block.subckt -o block_reduced.subckt -a merge
 
 # Also short out sub-milliohm resistors
 spice_subckt_rc_reduce block.subckt -o block_reduced.subckt -a merge --r-threshold 1e-3
+
+# Standard-cell flow: release body nodes for elimination
+spice_subckt_rc_reduce cell.pex_rc.spice -o cell_r.spice --short-body-to-rail
 
 # Name the supplies explicitly instead of auto-detecting
 spice_subckt_rc_reduce block.subckt -o out.subckt --power-ports VDD,VDDIO --ground-ports VSS
@@ -152,37 +155,72 @@ combinations, by conductance for parallel ones.
 
 ## Choosing thresholds
 
-`--tau` is the only knob that usually matters. Set it below the fastest
-transition you care about resolving; parasitics faster than that contribute
-nothing your simulation can see. Start at the default `1e-12`, raise it toward
-`1e-10`–`1e-9` for functional simulation where absolute accuracy matters less.
+`--tau` is the main knob. Set it well below the fastest transition you need to
+resolve; parasitics faster than that contribute nothing the simulation can see.
+The `1e-14` default is about 0.1–0.3% of a transition at 5nm-class nodes, and
+three orders below a 130nm-class transition — conservative either way.
 
-**`--pg-tau` is inert for standard cells, and that is expected.** Rail nodes in
-an extracted cell have very low resistance and small capacitance — a typical
-0.3 Ω rail segment with 0.3 fF of well capacitance gives τ ≈ 4.5e-17, five
-orders of magnitude below the default `--tau`. Those nodes are already
-eliminated before `--pg-tau` has anything to say. Sweeping `--pg-tau` from
-`1e-12` to `1e-6` on a realistic NAND2 changes the result not at all. The knob
-earns its keep on high-resistance well and substrate networks (kΩ × pF puts τ
-near `1e-9`), not on metal rails.
+The default was chosen against measurements, not scaled by intuition. On the
+sky130 HD standard-cell library (437 extracted cells, 67,829 nodes total):
 
-If a netlist reduces less than expected, the constraint is almost always node
-protection or `--max-fill`, not τ. Run with `-v` and compare the node count
-against the number of ports plus device terminals — for a well-reduced cell
-those are the same number.
+| `--tau` | nodes after | elements after |
+|---|---|---|
+| `1e-12` | 45,616 | 106,925 |
+| **`1e-14`** | **46,555** | **106,463** |
+| `1e-15` | 50,958 | 105,880 |
 
-### A worked example
+`1e-15` leaves 5,342 more nodes standing — an 11% regression — because the
+median free-node τ in these cells is 2.4e-16 and the distribution runs out to
+1.2e-14. `1e-14` sits just past the knee: it costs 2% against `1e-12` while
+being 100× safer for faster technologies.
 
-A NAND2 with extracted rails and signal nets, at defaults:
+### When a cell will not reduce further
 
-```
-Nodes:    40 -> 13
-Elements: 65 -> 17
-```
+It is almost never τ. On a real extracted cell, every unprotected node already
+sits below the threshold — the limits are node protection and `--max-fill`.
+For `lpflow_isobufsrckapwr_16` (484 nodes), 240 are protected outright: 232
+device terminals plus 8 ports. That is the floor, and raising `--tau` from
+`1e-14` to `1e-11` eliminates not one additional node.
 
-All 13 survivors are 5 ports plus 8 transistor terminals. Zero unprotected
-nodes remain — the cell is at its floor, and no threshold change can reduce it
-further without breaking device connectivity.
+`--max-fill` is what binds after that, and it trades node count against element
+count, because a star-to-mesh on a degree-N node creates N(N-1)/2 edges:
+
+| `--max-fill` | nodes | elements |
+|---|---|---|
+| 6 (default) | 324 | 751 |
+| 20 | 296 | 790 |
+| 100 | 262 | 1213 |
+| 1000 | 240 (floor) | 2274 |
+
+Reaching the floor nearly triples the element count. For a direct solver the
+matrix loses 26% of its dimension but gets roughly three times denser — usually
+a bad trade. The default of 6 is a reasonable operating point; 20 is a modest
+stretch.
+
+## Body shorting for standard cells
+
+`--short-body-to-rail` re-points every FET body terminal at the supply port its
+node is resistor-shorted to, discarding the tap-to-body well/substrate
+resistance.
+
+Body nodes are typically the largest protected population in an extracted cell
+— held solely by the device connection — so releasing them is the highest-value
+lever available. Across the sky130 HD library it beats the previous default on
+both axes at once:
+
+| | nodes | elements |
+|---|---|---|
+| `--tau 1e-12` (old default) | 45,616 | 106,925 |
+| `--tau 1e-14 --short-body-to-rail` | **45,029** | **103,409** |
+
+This is an approximation, not an exact transform: it assumes bodies are tied to
+the rails by construction. That holds for digital standard cells. Do not use it
+on circuits that depend on body effect or substrate coupling — bandgaps, ADCs
+and DACs, SerDes, anything with deliberately biased wells. Hence opt-in.
+
+Bodies are only ever tied to ports the subcircuit actually declares, so the
+rewrite cannot invent a connection to a net the cell does not have. A body with
+no supply port of its own is left alone.
 
 ## Input handling
 
