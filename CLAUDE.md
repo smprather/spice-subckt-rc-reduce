@@ -117,6 +117,27 @@ if the well/substrate network behind it has a high tau. On sky130 there is no
 such network so the terminal rewrite alone suffices, but the general fix is the
 rewrite, not removal of protection.
 
+### Negative passives
+
+Never emit a negative R or C, and never create one. `sanitize_value` in
+`parser.rs` is the single gate on the way in: negative R becomes `|R|`,
+negative C becomes 0, and each rewrite is recorded in `SpiceFile::negatives`
+and printed by `report_negatives` under a `!!!` banner. Do not make this quiet
+or optional — simulators disagree about negative passives and the input that
+produced one is an extraction bug.
+
+Negative R is not shorted, deliberately: merging its two nodes can join two
+device terminals. Negative C is not given its magnitude, deliberately: that
+would add charge that was never there.
+
+`eliminate_node` also refuses to eliminate through a resistance `<= 0`, since
+`1/g` is then infinite and `format_value` renders it as a saturated integer.
+Both replacement sites additionally check `is_finite()`.
+
+Reduction itself cannot produce a negative resistance: it is a Schur complement
+of a positive-conductance Laplacian, and `g_sum / (g_i * g_j)` with all terms
+positive stays positive. There is a randomised test pinning this.
+
 ### Capacitance redistribution
 
 When TICER eliminates a node, its capacitance is split by conductance across

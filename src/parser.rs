@@ -37,6 +37,53 @@ pub struct SpiceFile {
     pub trailer_lines: Vec<String>,
     /// Non-fatal problems found while parsing, for the caller to report.
     pub warnings: Vec<String>,
+    /// Negative R/C values found in the input and rewritten. Never silent:
+    /// simulators disagree on how to treat negative passives, and they are
+    /// almost always an extraction artifact rather than intent.
+    pub negatives: Vec<NegativeValue>,
+}
+
+/// A negative passive that was rewritten on the way in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NegativeValue {
+    pub name: String,
+    pub element_type: String,
+    pub original: f64,
+    pub replacement: f64,
+}
+
+impl NegativeValue {
+    pub fn describe(&self) -> String {
+        let action = if self.element_type == "R" {
+            "replaced with its magnitude"
+        } else {
+            "clamped to zero"
+        };
+        format!(
+            "{} = {} {}, now {}",
+            self.name,
+            format_value(self.original),
+            action,
+            format_value(self.replacement)
+        )
+    }
+}
+
+/// Rewrites a negative passive to something a simulator will treat sanely.
+///
+/// A negative resistance becomes its magnitude: the sign is the artifact, the
+/// magnitude is the series resistance the extractor computed, and keeping the
+/// element preserves the node it sits between. Shorting it out instead would
+/// merge those nodes, which can silently join two device terminals.
+///
+/// A negative capacitance becomes zero. These come from over-subtraction when
+/// an extractor decomposes coupling, so the physical value is at or near zero;
+/// taking the magnitude would add charge that was never there.
+fn sanitize_value(etype: &str, value: f64) -> f64 {
+    if value >= 0.0 {
+        return value;
+    }
+    if etype == "R" { value.abs() } else { 0.0 }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -178,9 +225,10 @@ pub fn parse_file(path: impl AsRef<Path>) -> Result<SpiceFile, String> {
 
         match current_subckt.as_mut() {
             Some(subckt) => {
-                let (element, warning) = parse_element(stripped);
+                let (element, warning, negative) = parse_element(stripped);
                 subckt.elements.push(element);
                 spice_file.warnings.extend(warning);
+                spice_file.negatives.extend(negative);
             }
             None => push_outside_line(&mut spice_file, line),
         }
@@ -283,10 +331,10 @@ fn write_all(spice_file: &SpiceFile, out: &mut impl Write) -> io::Result<()> {
 /// Parses one element line, also returning a warning when an R or C looks like
 /// it should have a value but none could be read. Such an element is treated as
 /// a passthrough, which silently blocks reduction, so the caller must say so.
-fn parse_element(line: &str) -> (Element, Option<String>) {
+fn parse_element(line: &str) -> (Element, Option<String>, Option<NegativeValue>) {
     let stripped = line.trim();
     if stripped.is_empty() {
-        return (text_only_element(line), None);
+        return (text_only_element(line), None, None);
     }
 
     let tokens: Vec<String> = stripped.split_whitespace().map(str::to_string).collect();
@@ -301,17 +349,25 @@ fn parse_element(line: &str) -> (Element, Option<String>) {
         let node_a = tokens[1].clone();
         let node_b = tokens[2].clone();
         if let Some(info) = extract_rc_info(&etype, &tokens) {
+            let value = sanitize_value(&etype, info.value);
+            let negative = (value != info.value).then(|| NegativeValue {
+                name: name.clone(),
+                element_type: etype.clone(),
+                original: info.value,
+                replacement: value,
+            });
             return (
                 Element {
                     name,
                     element_type: etype,
                     nodes: vec![node_a, node_b],
-                    value: Some(info.value),
+                    value: Some(value),
                     model: info.model,
                     params: info.params,
                     raw_line: stripped.to_string(),
                 },
                 None,
+                negative,
             );
         }
         let warning = format!(
@@ -328,6 +384,7 @@ fn parse_element(line: &str) -> (Element, Option<String>) {
                 raw_line: stripped.to_string(),
             },
             Some(warning),
+            None,
         );
     }
 
@@ -356,6 +413,7 @@ fn parse_element(line: &str) -> (Element, Option<String>) {
             params: BTreeMap::new(),
             raw_line: stripped.to_string(),
         },
+        None,
         None,
     )
 }

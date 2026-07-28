@@ -108,6 +108,7 @@ fn run_one(input: &str, output: &Path, args: &Args) -> Result<(), String> {
     for warning in &spice_file.warnings {
         eprintln!("warning: {input}: {warning}");
     }
+    report_negatives(input, &spice_file.negatives);
     if spice_file.subcircuits.is_empty() {
         return Err("No subcircuits found in input file.".to_string());
     }
@@ -143,6 +144,34 @@ fn run_one(input: &str, output: &Path, args: &Args) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+/// Negative passives are rewritten on the way in, and that is never allowed to
+/// pass quietly: it changes the netlist, and the input that produced it is
+/// almost certainly an extraction artifact worth chasing down.
+fn report_negatives(input: &str, negatives: &[rcreduce::parser::NegativeValue]) {
+    if negatives.is_empty() {
+        return;
+    }
+
+    const SHOWN: usize = 10;
+    let resistors = negatives.iter().filter(|n| n.element_type == "R").count();
+    let capacitors = negatives.len() - resistors;
+
+    eprintln!("!!! NEGATIVE VALUES REWRITTEN in {input}");
+    if resistors > 0 {
+        eprintln!("!!!   {resistors} negative resistor(s) replaced with their magnitude");
+    }
+    if capacitors > 0 {
+        eprintln!("!!!   {capacitors} negative capacitor(s) clamped to zero");
+    }
+    for negative in negatives.iter().take(SHOWN) {
+        eprintln!("!!!     {}", negative.describe());
+    }
+    if let Some(rest) = negatives.len().checked_sub(SHOWN).filter(|rest| *rest > 0) {
+        eprintln!("!!!     ... and {rest} more");
+    }
+    eprintln!("!!! These are extraction artifacts. Check the source netlist.");
 }
 
 /// The reduced form of one subcircuit, plus the statistics `-v` reports.

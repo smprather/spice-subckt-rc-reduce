@@ -561,3 +561,45 @@ fn short_body_to_rail_frees_body_nodes_without_changing_port_loading() {
     // Both FETs survive intact.
     assert_eq!(count(&shorted, "X"), 2);
 }
+
+#[test]
+fn no_negative_passive_ever_reaches_the_output() {
+    let input = temp_file("neg-in.subckt");
+    let output = temp_file("neg-out.subckt");
+    fs::write(
+        &input,
+        ".SUBCKT cell A B\n\
+         R1 A n1 -250\n\
+         R2 n1 n2 100\n\
+         C1 n1 0 -3f\n\
+         C2 n2 0 1f\n\
+         R3 n2 B 50\n\
+         Cc A B -0.5f\n\
+         .ENDS cell\n",
+    )
+    .unwrap();
+
+    let result = Command::new(env!("CARGO_BIN_EXE_spice_subckt_rc_reduce"))
+        .arg(&input)
+        .arg("-o")
+        .arg(&output)
+        .arg("--tau")
+        .arg("1e-9")
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+
+    let stderr = String::from_utf8(result.stderr).unwrap();
+    assert!(stderr.contains("NEGATIVE VALUES REWRITTEN"), "{stderr}");
+    assert!(stderr.contains("R1"), "{stderr}");
+
+    for line in fs::read_to_string(&output).unwrap().lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() >= 4 && matches!(&fields[0][..1], "R" | "C") {
+            assert!(
+                !fields[3].starts_with('-'),
+                "negative passive reached the output: {line}"
+            );
+        }
+    }
+}

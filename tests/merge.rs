@@ -229,3 +229,24 @@ fn resistor_params_are_weighted() {
     let resistor = g.elements.values().find(|elem| elem.etype == "R").unwrap();
     assert_eq!(resistor.model, "");
 }
+
+#[test]
+fn merge_leaves_non_positive_resistances_alone() {
+    // Series merge adds values straight through, so a negative input would
+    // otherwise propagate into the merged element.
+    let mut g = graph(&["A", "B"]);
+    g.add_element(RcElement::new("Rneg", "R", -50.0, "A", "n1"));
+    g.add_element(RcElement::new("Rpos", "R", 100.0, "n1", "B"));
+    reduce_merge(&mut g, 0.0);
+    assert!(g.nodes.contains("n1"));
+    for elem in g.elements.values() {
+        assert!(elem.value.is_finite());
+    }
+
+    // Parallel merge must not silently drop the non-positive branch either.
+    let mut g = graph(&["A", "B"]);
+    g.add_element(RcElement::new("Rz", "R", 0.0, "A", "B"));
+    g.add_element(RcElement::new("Rp", "R", 10.0, "A", "B"));
+    reduce_merge(&mut g, 0.0);
+    assert_eq!(g.elements.len(), 2, "parallel merge should not fire");
+}

@@ -237,6 +237,31 @@ C1 n1 0 1.5pF
   after the SPICE scale suffix is ignored. As in SPICE, a bare `F` means femto.
 - `MEG` is megohms; `M` on input is milli.
 
+## Negative passives
+
+The tool never emits a negative resistance or capacitance, and never creates
+one. Reduction is Gaussian elimination on a positive-conductance network, whose
+Schur complement stays positive — a Y-to-Δ or star-to-mesh step computes
+`R_ij = g_sum / (g_i * g_j)`, which cannot change sign. Verified across 118,684
+resistors in the reduced sky130 library, and by a randomised stress test over
+conductances spanning eleven decades.
+
+Negative values **in the input** are rewritten, loudly:
+
+| input | action | why |
+|---|---|---|
+| negative R | replaced by its magnitude | the sign is the artifact; the magnitude is the series resistance the extractor computed. Shorting instead would merge the two nodes, which can silently join two device terminals. |
+| negative C | clamped to zero | these come from over-subtraction when an extractor decomposes coupling, so the physical value is at or near zero. Taking the magnitude would add charge that was never there. |
+
+Every rewrite is reported on stderr under a `!!! NEGATIVE VALUES REWRITTEN`
+banner naming each element and its original value. They are extraction bugs
+worth chasing, not something to let pass quietly. Three cells in the sky130 HD
+library trip it, all with negative capacitors.
+
+A node whose resistance is zero or negative is also never eliminated *through*
+— doing so yields an infinite replacement — so such a network passes through
+structurally unchanged.
+
 ## What is conserved
 
 **Switched charge at every port is preserved.** That is the quantity that sets

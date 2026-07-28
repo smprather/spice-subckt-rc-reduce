@@ -97,6 +97,14 @@ fn eliminate_node(graph: &mut RcGraph, node: &str, max_fill: usize) -> bool {
     let resistors = graph.resistors_at(node);
     let caps = graph.capacitors_at(node);
 
+    // A non-positive resistance has no meaningful conductance, and eliminating
+    // through one yields an infinite or negative replacement. Extraction tools
+    // do emit these occasionally, so leave such a node exactly as it is rather
+    // than writing out a garbage element.
+    if resistors.iter().any(|resistor| resistor.value <= 0.0) {
+        return false;
+    }
+
     let mut branches: BTreeMap<String, Branch> = BTreeMap::new();
     for resistor in &resistors {
         let other = if resistor.node_a == node {
@@ -198,7 +206,7 @@ fn eliminate_node(graph: &mut RcGraph, node: &str, max_fill: usize) -> bool {
         let n1 = &neighbors[0];
         let n2 = &neighbors[1];
         let r_new = 1.0 / branches[n1].conductance + 1.0 / branches[n2].conductance;
-        if r_new > 0.0 {
+        if r_new > 0.0 && r_new.is_finite() {
             let (model, params) = merge_branch_params(&[&branches[n1], &branches[n2]]);
             let name = graph.new_name("R");
             graph.add_element(RcElement::with_model_params(
@@ -216,7 +224,7 @@ fn eliminate_node(graph: &mut RcGraph, node: &str, max_fill: usize) -> bool {
                     continue;
                 }
                 let r_new = g_sum / (gi * gj);
-                if r_new > 0.0 {
+                if r_new > 0.0 && r_new.is_finite() {
                     let (model, params) = merge_branch_params(&[&branches[ni], &branches[nj]]);
                     let name = graph.new_name("R");
                     graph.add_element(RcElement::with_model_params(
@@ -315,15 +323,11 @@ fn combine_parallel_resistors_at_neighbors(graph: &mut RcGraph, neighbors: &[Str
                 .into_iter()
                 .filter(|elem| elem.etype == "R")
                 .collect();
-            if resistors.len() < 2 {
+            if resistors.len() < 2 || resistors.iter().any(|elem| elem.value <= 0.0) {
                 continue;
             }
-            let g_total: f64 = resistors
-                .iter()
-                .filter(|resistor| resistor.value > 0.0)
-                .map(|resistor| 1.0 / resistor.value)
-                .sum();
-            if g_total <= 0.0 {
+            let g_total: f64 = resistors.iter().map(|resistor| 1.0 / resistor.value).sum();
+            if g_total <= 0.0 || !g_total.is_finite() {
                 continue;
             }
             let weights: Vec<f64> = resistors

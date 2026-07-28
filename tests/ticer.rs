@@ -205,3 +205,70 @@ fn eliminated_resistors_carry_model_and_temperature_coefficients() {
     assert_eq!(merged.model, "res_mod");
     assert_eq!(merged.params.get("TC1").map(String::as_str), Some("0.0001"));
 }
+
+#[test]
+fn never_creates_a_negative_or_infinite_resistance() {
+    // Gaussian elimination on a positive-conductance network is a Schur
+    // complement of an M-matrix, so replacement conductances g_i*g_j/g_sum stay
+    // positive. This pins that property against wildly spread conductances,
+    // where any cancellation bug would show up first.
+    let mut seed = 0x5eed_1234u64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 11) as f64 / (1u64 << 53) as f64
+    };
+
+    for trial in 0..200 {
+        let degree = 3 + trial % 6;
+        let ports: Vec<String> = (0..degree).map(|i| format!("p{i}")).collect();
+        let mut g = RcGraph::new(ports.clone(), None);
+        for (i, port) in ports.iter().enumerate() {
+            let r = 10f64.powf(next() * 11.0 - 4.0);
+            g.add_element(RcElement::new(&format!("R{i}"), "R", r, port, "ctr"));
+        }
+        g.add_element(RcElement::new("Cc", "C", 1e-15, "ctr", "0"));
+        reduce_ticer(&mut g, 1.0, 10_000);
+
+        for elem in g.elements.values() {
+            assert!(
+                elem.value.is_finite(),
+                "trial {trial}: {} is not finite ({})",
+                elem.name,
+                elem.value
+            );
+            if elem.etype == "R" {
+                assert!(
+                    elem.value > 0.0,
+                    "trial {trial}: negative resistance {} = {}",
+                    elem.name,
+                    elem.value
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn refuses_to_eliminate_through_a_non_positive_resistance() {
+    // Extraction tools do emit these. Eliminating through one produced an
+    // infinite replacement that formatted as a saturated integer.
+    for bad in [-50.0, 0.0] {
+        let mut g = graph(&["A", "B"]);
+        g.add_element(RcElement::new("Rbad", "R", bad, "A", "n1"));
+        g.add_element(RcElement::new("Rok", "R", 100.0, "n1", "B"));
+        g.add_element(RcElement::new("C1", "C", 1e-15, "n1", "0"));
+        reduce_ticer(&mut g, 1.0, 6);
+
+        assert!(g.nodes.contains("n1"), "n1 should survive for R={bad}");
+        assert_eq!(
+            g.elements.len(),
+            3,
+            "network should be untouched for R={bad}"
+        );
+        for elem in g.elements.values() {
+            assert!(elem.value.is_finite());
+        }
+    }
+}

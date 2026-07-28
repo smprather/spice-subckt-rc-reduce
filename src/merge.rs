@@ -33,16 +33,12 @@ fn merge_parallel_resistors(graph: &mut RcGraph) -> bool {
                 .into_iter()
                 .filter(|elem| elem.etype == "R")
                 .collect();
-            if resistors.len() < 2 {
+            if resistors.len() < 2 || resistors.iter().any(|elem| elem.value <= 0.0) {
                 continue;
             }
 
-            let conductance: f64 = resistors
-                .iter()
-                .filter(|resistor| resistor.value > 0.0)
-                .map(|resistor| 1.0 / resistor.value)
-                .sum();
-            if conductance <= 0.0 {
+            let conductance: f64 = resistors.iter().map(|resistor| 1.0 / resistor.value).sum();
+            if conductance <= 0.0 || !conductance.is_finite() {
                 continue;
             }
 
@@ -133,7 +129,9 @@ fn merge_series_resistors(graph: &mut RcGraph) -> bool {
         let r2 = &elems[1];
         let other1 = other_node(r1, &node);
         let other2 = other_node(r2, &node);
-        if other1 == other2 {
+        // Series adds values straight through, so a non-positive input would
+        // propagate into the merged element.
+        if other1 == other2 || r1.value <= 0.0 || r2.value <= 0.0 {
             continue;
         }
 

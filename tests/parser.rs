@@ -304,3 +304,45 @@ fn an_unreadable_rc_value_is_reported() {
     assert_eq!(sf.subcircuits[0].elements[0].value, None);
     assert!(sf.warnings.iter().any(|w| w.contains("R1")));
 }
+
+#[test]
+fn negative_passives_are_rewritten_and_reported() {
+    let path = temp_file("negatives.subckt");
+    fs::write(
+        &path,
+        ".SUBCKT cell A B\n\
+         R1 A n1 -250\n\
+         R2 n1 B mod R=-1.5k TC1=0.001\n\
+         C1 n1 0 -3f\n\
+         C2 A B 2f\n\
+         R3 A B 10\n\
+         .ENDS cell\n",
+    )
+    .unwrap();
+
+    let sf = parse_file(path).unwrap();
+    let elements = &sf.subcircuits[0].elements;
+
+    // Negative resistance keeps the element, taking its magnitude.
+    approx(elements[0].value.unwrap(), 250.0);
+    // Model/param form goes through the same gate.
+    approx(elements[1].value.unwrap(), 1500.0);
+    assert_eq!(elements[1].model, "mod");
+    // Negative capacitance clamps to zero rather than flipping sign.
+    approx(elements[2].value.unwrap(), 0.0);
+    // Positive values are untouched.
+    approx(elements[3].value.unwrap(), 2e-15);
+    approx(elements[4].value.unwrap(), 10.0);
+
+    assert_eq!(sf.negatives.len(), 3);
+    let names: Vec<&str> = sf.negatives.iter().map(|n| n.name.as_str()).collect();
+    assert_eq!(names, ["R1", "R2", "C1"]);
+    assert!(sf.negatives[0].describe().contains("magnitude"));
+    assert!(sf.negatives[2].describe().contains("zero"));
+}
+
+#[test]
+fn a_clean_netlist_reports_no_negatives() {
+    let sf = parse_file(testdata("simple_rc_chain.subckt")).unwrap();
+    assert!(sf.negatives.is_empty());
+}
