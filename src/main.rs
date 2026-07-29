@@ -163,7 +163,7 @@ fn report_negatives(input: &str, negatives: &[rcreduce::parser::NegativeValue]) 
         eprintln!("!!!   {resistors} negative resistor(s) replaced with their magnitude");
     }
     if capacitors > 0 {
-        eprintln!("!!!   {capacitors} negative capacitor(s) clamped to zero");
+        eprintln!("!!!   {capacitors} negative capacitor(s) commented out");
     }
     for negative in negatives.iter().take(SHOWN) {
         eprintln!("!!!     {}", negative.describe());

@@ -328,8 +328,25 @@ fn negative_passives_are_rewritten_and_reported() {
     // Model/param form goes through the same gate.
     approx(elements[1].value.unwrap(), 1500.0);
     assert_eq!(elements[1].model, "mod");
-    // Negative capacitance clamps to zero rather than flipping sign.
-    approx(elements[2].value.unwrap(), 0.0);
+    // Negative capacitance is commented out, keeping the original line visible.
+    assert!(elements[2].is_text_only());
+    assert!(
+        elements[2].raw_line.starts_with('*'),
+        "{}",
+        elements[2].raw_line
+    );
+    assert!(
+        elements[2]
+            .raw_line
+            .contains("negative capacitance removed"),
+        "{}",
+        elements[2].raw_line
+    );
+    assert!(
+        elements[2].raw_line.contains("-3f"),
+        "{}",
+        elements[2].raw_line
+    );
     // Positive values are untouched.
     approx(elements[3].value.unwrap(), 2e-15);
     approx(elements[4].value.unwrap(), 10.0);
@@ -338,11 +355,45 @@ fn negative_passives_are_rewritten_and_reported() {
     let names: Vec<&str> = sf.negatives.iter().map(|n| n.name.as_str()).collect();
     assert_eq!(names, ["R1", "R2", "C1"]);
     assert!(sf.negatives[0].describe().contains("magnitude"));
-    assert!(sf.negatives[2].describe().contains("zero"));
+    assert!(sf.negatives[2].describe().contains("commented out"));
 }
 
 #[test]
 fn a_clean_netlist_reports_no_negatives() {
     let sf = parse_file(testdata("simple_rc_chain.subckt")).unwrap();
     assert!(sf.negatives.is_empty());
+}
+
+#[test]
+fn a_commented_out_negative_capacitor_stays_a_comment_on_reread() {
+    let path = temp_file("neg-roundtrip.subckt");
+    fs::write(
+        &path,
+        ".SUBCKT cell A B\nCbad A B -3f\nR1 A B 10\n.ENDS cell\n",
+    )
+    .unwrap();
+
+    let sf = parse_file(&path).unwrap();
+    assert_eq!(sf.negatives.len(), 1);
+
+    let out = temp_file("neg-roundtrip-out.subckt");
+    write_file(&sf, &out).unwrap();
+    let text = fs::read_to_string(&out).unwrap();
+    assert!(
+        text.contains("* negative capacitance removed: Cbad A B -3f"),
+        "{text}"
+    );
+
+    // Reading the result back must not resurrect it as an element.
+    let again = parse_file(&out).unwrap();
+    assert!(
+        again.negatives.is_empty(),
+        "comment must not re-parse as a capacitor"
+    );
+    let caps = again.subcircuits[0]
+        .elements
+        .iter()
+        .filter(|e| e.element_type == "C")
+        .count();
+    assert_eq!(caps, 0);
 }

@@ -121,14 +121,18 @@ rewrite, not removal of protection.
 
 Never emit a negative R or C, and never create one. `sanitize_value` in
 `parser.rs` is the single gate on the way in: negative R becomes `|R|`,
-negative C becomes 0, and each rewrite is recorded in `SpiceFile::negatives`
-and printed by `report_negatives` under a `!!!` banner. Do not make this quiet
-or optional — simulators disagree about negative passives and the input that
+negative C is turned into a text-only element whose `raw_line` is the original
+line commented out, and each rewrite is recorded in `SpiceFile::negatives` and
+printed by `report_negatives` under a `!!!` banner. Do not make this quiet or
+optional — simulators disagree about negative passives and the input that
 produced one is an extraction bug.
 
 Negative R is not shorted, deliberately: merging its two nodes can join two
-device terminals. Negative C is not given its magnitude, deliberately: that
-would add charge that was never there.
+device terminals. Negative C is commented out rather than zeroed or given its
+magnitude — the magnitude would add charge that was never there, a zero-valued
+element is clutter, and the comment keeps the artifact visible at the line
+where it occurred. The comment must not re-parse as an element on a second
+pass; there is a round-trip test for that.
 
 `eliminate_node` also refuses to eliminate through a resistance `<= 0`, since
 `1/g` is then infinite and `format_value` renders it as a saturated integer.

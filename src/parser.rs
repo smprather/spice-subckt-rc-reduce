@@ -49,41 +49,47 @@ pub struct NegativeValue {
     pub name: String,
     pub element_type: String,
     pub original: f64,
-    pub replacement: f64,
+    pub action: NegativeAction,
 }
 
-impl NegativeValue {
-    pub fn describe(&self) -> String {
-        let action = if self.element_type == "R" {
-            "replaced with its magnitude"
-        } else {
-            "clamped to zero"
-        };
-        format!(
-            "{} = {} {}, now {}",
-            self.name,
-            format_value(self.original),
-            action,
-            format_value(self.replacement)
-        )
-    }
-}
-
-/// Rewrites a negative passive to something a simulator will treat sanely.
+/// What was done about a negative passive.
 ///
-/// A negative resistance becomes its magnitude: the sign is the artifact, the
+/// A negative resistance keeps its magnitude: the sign is the artifact, the
 /// magnitude is the series resistance the extractor computed, and keeping the
 /// element preserves the node it sits between. Shorting it out instead would
 /// merge those nodes, which can silently join two device terminals.
 ///
-/// A negative capacitance becomes zero. These come from over-subtraction when
-/// an extractor decomposes coupling, so the physical value is at or near zero;
-/// taking the magnitude would add charge that was never there.
-fn sanitize_value(etype: &str, value: f64) -> f64 {
-    if value >= 0.0 {
-        return value;
+/// A negative capacitance is commented out rather than given a value. These
+/// come from over-subtraction when an extractor decomposes coupling, so the
+/// physical value is at or near zero — but the original line stays in the file
+/// as a comment, so the artifact is still visible where it occurred.
+#[derive(Clone, Debug, PartialEq)]
+pub enum NegativeAction {
+    Magnitude(f64),
+    CommentedOut,
+}
+
+impl NegativeValue {
+    pub fn describe(&self) -> String {
+        match self.action {
+            NegativeAction::Magnitude(value) => format!(
+                "{} = {} replaced with its magnitude, now {}",
+                self.name,
+                format_value(self.original),
+                format_value(value)
+            ),
+            NegativeAction::CommentedOut => format!(
+                "{} = {} commented out of the netlist",
+                self.name,
+                format_value(self.original)
+            ),
+        }
     }
-    if etype == "R" { value.abs() } else { 0.0 }
+}
+
+/// Comments a line out, keeping the original text visible in the output.
+fn comment_out(line: &str, reason: &str) -> String {
+    format!("* {reason}: {line}")
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -349,12 +355,29 @@ fn parse_element(line: &str) -> (Element, Option<String>, Option<NegativeValue>)
         let node_a = tokens[1].clone();
         let node_b = tokens[2].clone();
         if let Some(info) = extract_rc_info(&etype, &tokens) {
-            let value = sanitize_value(&etype, info.value);
+            // A negative capacitance is dropped rather than valued: the line is
+            // commented out so the artifact stays visible where it occurred.
+            if info.value < 0.0 && etype == "C" {
+                let negative = NegativeValue {
+                    name,
+                    element_type: etype,
+                    original: info.value,
+                    action: NegativeAction::CommentedOut,
+                };
+                let line = comment_out(stripped, "negative capacitance removed");
+                return (text_only_element(&line), None, Some(negative));
+            }
+
+            let value = if info.value < 0.0 {
+                info.value.abs()
+            } else {
+                info.value
+            };
             let negative = (value != info.value).then(|| NegativeValue {
                 name: name.clone(),
                 element_type: etype.clone(),
                 original: info.value,
-                replacement: value,
+                action: NegativeAction::Magnitude(value),
             });
             return (
                 Element {

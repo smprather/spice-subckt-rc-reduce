@@ -251,10 +251,17 @@ Negative values **in the input** are rewritten, loudly:
 | input | action | why |
 |---|---|---|
 | negative R | replaced by its magnitude | the sign is the artifact; the magnitude is the series resistance the extractor computed. Shorting instead would merge the two nodes, which can silently join two device terminals. |
-| negative C | clamped to zero | these come from over-subtraction when an extractor decomposes coupling, so the physical value is at or near zero. Taking the magnitude would add charge that was never there. |
+| negative C | commented out | these come from over-subtraction when an extractor decomposes coupling, so the physical value is at or near zero. Taking the magnitude would add charge that was never there, and a zero-valued capacitor is just clutter. |
 
-Every rewrite is reported on stderr under a `!!! NEGATIVE VALUES REWRITTEN`
-banner naming each element and its original value. They are extraction bugs
+A removed capacitor stays in the file as a comment, so the artifact is still
+visible at the line where it occurred and the original value is recoverable:
+
+```
+* negative capacitance removed: C31 VPB VGND -0.02123f
+```
+
+Every rewrite is also reported on stderr under a `!!! NEGATIVE VALUES
+REWRITTEN` banner naming each element and its original value. They are extraction bugs
 worth chasing, not something to let pass quietly. Three cells in the sky130 HD
 library trip it, all with negative capacitors.
 
