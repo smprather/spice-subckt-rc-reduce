@@ -26,20 +26,20 @@ Requires Rust 1.96+ and Cargo.
 cargo build --release
 ```
 
-The binary lands at `target/release/spice_subckt_rc_reduce`.
+The binary lands at `target/release/spice-subckt-rc-reduce`.
 
 ## Quick start
 
 One file:
 
 ```
-spice_subckt_rc_reduce cell.subckt -o cell_reduced.subckt -v
+spice-subckt-rc-reduce cell.subckt -o cell_reduced.subckt -v
 ```
 
 A whole library in one invocation, one output per input:
 
 ```
-spice_subckt_rc_reduce cells/*.subckt --output-dir reduced/
+spice-subckt-rc-reduce cells/*.subckt --output-dir reduced/
 ```
 
 ## Options
@@ -66,22 +66,22 @@ Exactly one of `-o` / `--output-dir` is required. Options accept both
 
 ```
 # Aggressive reduction for functional simulation
-spice_subckt_rc_reduce block.subckt -o block_reduced.subckt --tau 1e-9 -v
+spice-subckt-rc-reduce block.subckt -o block_reduced.subckt --tau 1e-9 -v
 
 # Merge-only: R and C values preserved exactly
-spice_subckt_rc_reduce block.subckt -o block_reduced.subckt -a merge
+spice-subckt-rc-reduce block.subckt -o block_reduced.subckt -a merge
 
 # Also short out sub-milliohm resistors
-spice_subckt_rc_reduce block.subckt -o block_reduced.subckt -a merge --r-threshold 1e-3
+spice-subckt-rc-reduce block.subckt -o block_reduced.subckt -a merge --r-threshold 1e-3
 
 # Standard-cell flow: release body nodes for elimination
-spice_subckt_rc_reduce cell.pex_rc.spice -o cell_r.spice --short-body-to-rail
+spice-subckt-rc-reduce cell.pex_rc.spice -o cell_r.spice --short-body-to-rail
 
 # Name the supplies explicitly instead of auto-detecting
-spice_subckt_rc_reduce block.subckt -o out.subckt --power-ports VDD,VDDIO --ground-ports VSS
+spice-subckt-rc-reduce block.subckt -o out.subckt --power-ports VDD,VDDIO --ground-ports VSS
 
 # Batch a cell library, bounded to 8 workers
-spice_subckt_rc_reduce lib/*.subckt --output-dir reduced/ --jobs 8
+spice-subckt-rc-reduce lib/*.subckt --output-dir reduced/ --jobs 8
 ```
 
 ## How reduction works
@@ -289,7 +289,7 @@ Body shorting adds none of its own.
 Re-run it on your own cells with:
 
 ```
-validation/charge_conservation.py --binary target/release/spice_subckt_rc_reduce \
+validation/charge-conservation.py --binary target/release/spice-subckt-rc-reduce \
     cells/*.pex_rc.spice
 ```
 

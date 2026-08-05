@@ -206,7 +206,7 @@ Do not "fix" the lumped total by re-adding the dropped shares. Conductance
 weighting is what makes the redistribution correct; re-adding capacitance that
 is never switched would bias dynamic power high.
 
-`validation/charge_conservation.py` re-runs that check (needs ngspice on PATH).
+`validation/charge-conservation.py` re-runs that check (needs ngspice on PATH).
 Run it after any change to `eliminate_node`, capacitance redistribution, or
 body shorting.
 

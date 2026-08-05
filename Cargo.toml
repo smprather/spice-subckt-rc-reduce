@@ -10,7 +10,7 @@ name = "rcreduce"
 path = "src/lib.rs"
 
 [[bin]]
-name = "spice_subckt_rc_reduce"
+name = "spice-subckt-rc-reduce"
 path = "src/main.rs"
 
 [profile.release]

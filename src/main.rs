@@ -483,7 +483,7 @@ fn take_value(args: &[String], index: usize, option: &str) -> Result<String, Str
 /// line's indentation, which silently flattens help text.
 fn usage() -> String {
     "\
-Usage: spice_subckt_rc_reduce <input.subckt>... (-o <file> | --output-dir <dir>) [options]
+Usage: spice-subckt-rc-reduce <input.subckt>... (-o <file> | --output-dir <dir>) [options]
 
 Reduces parasitic RC networks in SPICE .subckt models while preserving
 behaviour at ports, device terminals and supply nets.

@@ -17,8 +17,8 @@ valid comparison points.
 
 Requires ngspice on PATH. Usage:
 
-    validation/charge_conservation.py cells/*.pex_rc.spice
-    validation/charge_conservation.py --binary ./target/release/... cells/*.spice
+    validation/charge-conservation.py cells/*.pex_rc.spice
+    validation/charge-conservation.py --binary ./target/release/... cells/*.spice
 """
 
 import argparse
@@ -29,7 +29,7 @@ import sys
 import tempfile
 
 VDD = 1.8
-DEFAULT_BINARY = "target/release/spice_subckt_rc_reduce"
+DEFAULT_BINARY = "target/release/spice-subckt-rc-reduce"
 
 
 def subckt_header(path):
