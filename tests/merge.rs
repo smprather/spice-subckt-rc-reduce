@@ -16,7 +16,7 @@ fn testdata(name: &str) -> PathBuf {
 
 fn approx(left: f64, right: f64) {
     assert!(
-        (left - right).abs() <= right.abs().max(1.0) * 1e-9,
+        (left - right).abs() <= right.abs() * 1e-9,
         "{left} != {right}"
     );
 }
@@ -53,6 +53,91 @@ fn merges_parallel_resistors_and_capacitors() {
         .collect();
     assert_eq!(caps.len(), 1);
     approx(caps[0].value, 3e-12);
+}
+
+#[test]
+fn merges_resistor_instance_multipliers_as_conductance() {
+    let mut g = graph(&["a", "b"]);
+    g.add_element(RcElement::with_model_params(
+        "R1",
+        "R",
+        100.0,
+        "a",
+        "b",
+        "",
+        BTreeMap::from([("m".to_string(), "2".to_string())]),
+    ));
+    g.add_element(RcElement::new("R2", "R", 100.0, "a", "b"));
+
+    reduce_merge(&mut g, 0.0);
+
+    let resistors = g.elements_between("a", "b");
+    assert_eq!(resistors.len(), 1);
+    approx(resistors[0].value, 100.0 / 3.0);
+    assert!(resistors[0].params.is_empty());
+}
+
+#[test]
+fn merge_retains_modeled_passives_and_unrecognized_instance_parameters() {
+    let mut g = graph(&["a", "b"]);
+    g.add_element(RcElement::with_model_params(
+        "R1",
+        "R",
+        100.0,
+        "a",
+        "b",
+        "rmodel",
+        BTreeMap::new(),
+    ));
+    g.add_element(RcElement::new("R2", "R", 100.0, "a", "b"));
+    g.add_element(RcElement::with_model_params(
+        "C1",
+        "C",
+        1e-12,
+        "a",
+        "x",
+        "",
+        BTreeMap::from([("IC".to_string(), "0.1".to_string())]),
+    ));
+    g.add_element(RcElement::new("C2", "C", 1e-12, "x", "b"));
+
+    reduce_merge(&mut g, 0.0);
+
+    assert_eq!(g.elements.len(), 4);
+    assert!(g.nodes.contains("x"));
+}
+
+#[test]
+fn merge_does_not_put_a_resistor_self_loop_in_series_with_a_branch() {
+    let mut g = graph(&["a", "b"]);
+    g.add_element(RcElement::new("R1", "R", 100.0, "a", "x"));
+    g.add_element(RcElement::new("R2", "R", 1.0, "x", "x"));
+
+    reduce_merge(&mut g, 2.0);
+
+    approx(g.elements_between("a", "x")[0].value, 100.0);
+}
+
+#[test]
+fn merge_averages_large_finite_temperature_coefficients_without_overflow() {
+    let mut g = graph(&["a", "b"]);
+    for name in ["R1", "R2"] {
+        g.add_element(RcElement::with_model_params(
+            name,
+            "R",
+            100.0,
+            "a",
+            "b",
+            "",
+            BTreeMap::from([("tc1".to_string(), "1e308".to_string())]),
+        ));
+    }
+
+    reduce_merge(&mut g, 0.0);
+
+    let resistors = g.elements_between("a", "b");
+    assert_eq!(resistors.len(), 1);
+    approx(resistors[0].params["TC1"].parse().unwrap(), 1e308);
 }
 
 #[test]
@@ -168,14 +253,13 @@ fn resistor_params_are_weighted() {
 
     let mut g = graph(&["a", "b"]);
     g.add_element(RcElement::with_model_params(
-        "R1", "R", 100.0, "a", "b", "mod", params1,
+        "R1", "R", 100.0, "a", "b", "", params1,
     ));
     g.add_element(RcElement::with_model_params(
-        "R2", "R", 100.0, "a", "b", "mod", params2,
+        "R2", "R", 100.0, "a", "b", "", params2,
     ));
     reduce_merge(&mut g, 0.0);
     let resistor = g.elements.values().find(|elem| elem.etype == "R").unwrap();
-    assert_eq!(resistor.model, "mod");
     approx(resistor.params["TC1"].parse().unwrap(), 0.002);
     approx(resistor.params["TC2"].parse().unwrap(), 0.0001);
 
@@ -185,14 +269,14 @@ fn resistor_params_are_weighted() {
     params2.insert("TC2".to_string(), "0.0000006".to_string());
     let mut g = graph(&["a", "b"]);
     g.add_element(RcElement::with_model_params(
-        "R1", "R", 100.0, "a", "b", "mod", params1,
+        "R1", "R", 100.0, "a", "b", "", params1,
     ));
     g.add_element(RcElement::with_model_params(
-        "R2", "R", 100.0, "a", "b", "mod", params2,
+        "R2", "R", 100.0, "a", "b", "", params2,
     ));
     reduce_merge(&mut g, 0.0);
     let resistor = g.elements.values().find(|elem| elem.etype == "R").unwrap();
-    assert_eq!(resistor.params["TC2"], "6e-07");
+    approx(resistor.params["TC2"].parse().unwrap(), 6e-7);
 
     let mut params1 = BTreeMap::new();
     params1.insert("TC1".to_string(), "0.001".to_string());
@@ -200,10 +284,10 @@ fn resistor_params_are_weighted() {
     params2.insert("TC1".to_string(), "0.003".to_string());
     let mut g = graph(&["a", "b"]);
     g.add_element(RcElement::with_model_params(
-        "R1", "R", 100.0, "a", "n1", "mod", params1,
+        "R1", "R", 100.0, "a", "n1", "", params1,
     ));
     g.add_element(RcElement::with_model_params(
-        "R2", "R", 300.0, "n1", "b", "mod", params2,
+        "R2", "R", 300.0, "n1", "b", "", params2,
     ));
     reduce_merge(&mut g, 0.0);
     let resistor = g.elements.values().find(|elem| elem.etype == "R").unwrap();
@@ -226,8 +310,8 @@ fn resistor_params_are_weighted() {
         "R2", "R", 100.0, "a", "b", "mod_b", params,
     ));
     reduce_merge(&mut g, 0.0);
-    let resistor = g.elements.values().find(|elem| elem.etype == "R").unwrap();
-    assert_eq!(resistor.model, "");
+    assert_eq!(g.elements["R1"].model, "mod_a");
+    assert_eq!(g.elements["R2"].model, "mod_b");
 }
 
 #[test]

@@ -1,148 +1,120 @@
 #!/usr/bin/env python3
-"""Check that reduction preserves the charge a driver must deliver.
+"""Compare the settled small-signal switched charge of each driven pin.
 
-Total lumped capacitance is the wrong thing to measure. Reduction merges nodes,
-and capacitance between two nodes that end up equipotential stores no charge --
-counting it makes the netlist look like it lost capacitance when nothing that
-draws switching current has changed.
-
-What actually sets dynamic power is the charge the driver delivers, Q = C_eff*V.
-This script measures that directly: for each port in turn, ramp it to VDD with
-every other port held at 0, integrate the source current, and compare the
-original netlist against the reduced one.
-
-Devices are stripped so the comparison isolates the RC network -- their terminal
-nodes are protected from elimination, so they survive in both versions and make
-valid comparison points.
-
-Requires ngspice on PATH. Usage:
-
-    validation/charge-conservation.py cells/*.pex_rc.spice
-    validation/charge-conservation.py --binary ./target/release/... cells/*.spice
+For a linear RC circuit the DC-subtracted step charge is the switching voltage
+times the low-frequency limit of Im(Y)/omega. Extracting it from AC avoids
+integrating the much larger steady current on resistively connected pins.
 """
 
 import argparse
-import os
-import re
-import subprocess
+import math
 import sys
 import tempfile
+from pathlib import Path
 
-VDD = 1.8
-DEFAULT_BINARY = "target/release/spice-subckt-rc-reduce"
-
-
-def subckt_header(path):
-    """Subcircuit name and port list, with `+` continuations folded in."""
-    joined = []
-    with open(path) as handle:
-        for line in handle:
-            stripped = line.strip()
-            if stripped.startswith("+") and joined:
-                joined[-1] += " " + stripped[1:].strip()
-            else:
-                joined.append(stripped)
-    for line in joined:
-        if line.lower().startswith(".subckt"):
-            fields = line.split()
-            return fields[1], fields[2:]
-    return None, None
+from spice_validation import (
+    ValidationError,
+    add_common_arguments,
+    boundaries,
+    measure_response,
+    parse_extraction,
+    positive,
+    reduce_extraction,
+)
 
 
-def strip_devices(src, dst):
-    """Keep the passive RC network; device terminals stay as ordinary nodes."""
-    kept = [
-        line
-        for line in open(src).read().splitlines()
-        if not re.match(r"^[XxMm]", line)
+def settled_charge(response, index, voltage, tolerance, absolute_tolerance):
+    measurements = [
+        voltage * values[index].imag / (math.tau * frequency)
+        for frequency, values in zip(
+            response.frequencies, response.ac[index], strict=True
+        )
     ]
-    with open(dst, "w") as handle:
-        handle.write("\n".join(kept) + "\n")
+    first, last = measurements[0], measurements[-1]
+    if abs(first - last) > max(abs(first) * tolerance, absolute_tolerance):
+        raise ValidationError(
+            "charge varies over the two probe frequencies; lower --frequency-hz"
+        )
+    return first
 
 
-def measure_charge(netlist, name, ports, driven, workdir):
-    deck = [
-        "* switched-charge testbench",
-        f".include {netlist}",
-        "Xdut " + " ".join(ports) + f" {name}",
-    ]
-    for index, port in enumerate(ports):
-        if port == driven:
-            deck.append(f"Vdrv {port} 0 PWL(0 0 1n 0 101n {VDD})")
+def check_charge(args, workdir):
+    worst = None
+    checked = 0
+    binary = args.binary.resolve()
+    for source in args.cells:
+        original = parse_extraction(source, args.fet_model)
+        if args.compare:
+            reduced = parse_extraction(args.compare, args.fet_model)
         else:
-            deck.append(f"V{index} {port} 0 0")
-    deck += [
-        ".option gmin=1e-15 reltol=1e-6 abstol=1e-18 chgtol=1e-20",
-        ".tran 0.5n 150n",
-        ".measure tran qa integ i(Vdrv) from=0 to=150n",
-        ".end",
-    ]
-    deck_path = os.path.join(workdir, "tb.sp")
-    with open(deck_path, "w") as handle:
-        handle.write("\n".join(deck) + "\n")
-
-    result = subprocess.run(
-        ["ngspice", "-b", deck_path], capture_output=True, text=True, cwd=workdir
-    )
-    found = re.search(r"^qa\s*=\s*(\S+)", result.stdout, re.M)
-    return float(found.group(1)) if found else None
-
-
-def check_cell(src, binary, extra_flags, workdir):
-    name, ports = subckt_header(src)
-    if not name:
-        return []
-
-    full = os.path.join(workdir, "full.spice")
-    reduced = os.path.join(workdir, "reduced.spice")
-    strip_devices(src, full)
-    run = subprocess.run(
-        [binary, full, "-o", reduced, *extra_flags], capture_output=True, text=True
-    )
-    if run.returncode != 0:
-        print(f"  reduction failed for {os.path.basename(src)}: {run.stderr.strip()}")
-        return []
-
-    errors = []
-    for port in ports:
-        before = measure_charge(full, name, ports, port, workdir)
-        after = measure_charge(reduced, name, ports, port, workdir)
-        if before is None or after is None or abs(before) < 1e-21:
-            continue
-        errors.append((abs(after - before) / abs(before), port))
-    return errors
+            reduced = reduce_extraction(
+                binary,
+                original.source,
+                workdir / "reduced.spice",
+                args.flags,
+                args.fet_model,
+            )
+        for key, ports in boundaries(original, reduced, args.device_terminals):
+            options = (
+                args.frequency_hz / 10,
+                args.frequency_hz,
+                1,
+                workdir / "simulation",
+            )
+            before = measure_response(original, original.cells[key], ports, *options)
+            after = measure_response(reduced, reduced.cells[key], ports, *options)
+            for index, pin in enumerate(ports):
+                charge_options = (
+                    index,
+                    args.voltage,
+                    args.tolerance,
+                    args.absolute_tolerance,
+                )
+                try:
+                    reference = settled_charge(before, *charge_options)
+                    candidate = settled_charge(after, *charge_options)
+                except ValidationError as exc:
+                    raise ValidationError(f"{source}:{key}:{pin}: {exc}") from exc
+                difference = abs(reference - candidate)
+                scale = max(abs(reference), args.absolute_tolerance / args.tolerance)
+                error = difference / scale
+                if worst is None or error > worst[0]:
+                    worst = (error, source.name, key, pin, reference, candidate)
+                checked += 1
+    return checked, worst
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("cells", nargs="+")
-    parser.add_argument("--binary", default=DEFAULT_BINARY)
-    parser.add_argument("--tolerance", type=float, default=1e-3)
+    add_common_arguments(parser, absolute_tolerance=1e-21)
     parser.add_argument(
-        "--flag",
-        action="append",
-        default=[],
-        dest="flags",
-        help="extra reducer flag, repeatable (e.g. --flag=--short-body-to-rail)",
+        "--voltage", type=positive, default=1.8, help="switching voltage in V"
+    )
+    parser.add_argument(
+        "--frequency-hz",
+        type=positive,
+        default=1e3,
+        help="upper low-frequency probe in Hz",
     )
     args = parser.parse_args()
+    if args.compare and (len(args.cells) != 1 or args.flags):
+        parser.error("--compare requires exactly one input and takes no reducer flags")
+    if args.frequency_hz / 10 == 0:
+        parser.error("--frequency-hz is too small")
 
-    worst = (0.0, "", "")
-    checked = 0
-    with tempfile.TemporaryDirectory() as workdir:
-        for src in args.cells:
-            for error, port in check_cell(src, args.binary, args.flags, workdir):
-                checked += 1
-                if error > worst[0]:
-                    worst = (error, os.path.basename(src), port)
-
-    if not checked:
-        print("no measurements taken")
+    try:
+        with tempfile.TemporaryDirectory(prefix="rcreduce-charge-") as directory:
+            checked, worst = check_charge(args, Path(directory))
+    except (OSError, ValidationError) as exc:
+        print(f"validation error: {exc}", file=sys.stderr)
         return 1
 
-    print(f"{checked} port measurements across {len(args.cells)} cells")
-    print(f"worst switched-charge error: {worst[0]:.2e}  ({worst[1]}:{worst[2]})")
-    if worst[0] > args.tolerance:
+    error, filename, name, pin, before, after = worst
+    print(f"{checked} pin measurements across {len(args.cells)} input files")
+    print(
+        f"worst switched-charge error: {error:.2e} ({filename}:{name}:{pin}, {before:.6g} -> {after:.6g} C)"
+    )
+    if error > args.tolerance:
         print(f"FAIL: exceeds tolerance {args.tolerance:.0e}")
         return 1
     print(f"PASS: within tolerance {args.tolerance:.0e}")

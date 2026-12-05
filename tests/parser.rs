@@ -192,6 +192,147 @@ fn passthrough_roundtrip() {
 }
 
 #[test]
+fn library_corners_keep_their_subcircuits_and_surrounding_lines() {
+    let path = temp_file("ordered-corners.subckt");
+    let out = temp_file("ordered-corners-output.subckt");
+    let original = "* two corners\n\
+        .global before\n\
+        .lib tt\n\
+        .SUBCKT cell a b\n\
+        R1 a b 100\n\
+        .ENDS cell\n\
+        .endl tt\n\
+        * between corners\n\
+        .global between\n\
+        .lib ff\n\
+        .SUBCKT cell a b\n\
+        R1 a b 50\n\
+        .ENDS cell\n\
+        .endl ff\n\
+        .global after\n";
+    fs::write(&path, original).unwrap();
+
+    let sf = parse_file(&path).unwrap();
+    write_file(&sf, &out).unwrap();
+
+    assert_eq!(fs::read_to_string(out).unwrap(), original);
+    assert_eq!(
+        sf.global_nodes().collect::<Vec<_>>(),
+        ["before", "between", "after"]
+    );
+}
+
+#[test]
+fn passthrough_expressions_keep_all_of_their_voltage_nodes() {
+    let path = temp_file("voltage-references.subckt");
+    fs::write(
+        &path,
+        ".SUBCKT cell in out\n\
+         B1 out 0 V={V(a)+2*v ( b, c )+exp(v(d))}\n\
+         .ic V(start)=1\n\
+         .nodeset V(hint)=0.5\n\
+         .global vdd! vss!\n\
+         .ENDS cell\n",
+    )
+    .unwrap();
+
+    let sf = parse_file(path).unwrap();
+    let elements = &sf.subcircuits[0].elements;
+    assert_eq!(elements[0].nodes, ["out", "0", "a", "b", "c", "d"]);
+    assert_eq!(elements[1].nodes, ["start"]);
+    assert_eq!(elements[2].nodes, ["hint"]);
+    assert_eq!(elements[3].nodes, ["vdd!", "vss!"]);
+}
+
+#[test]
+fn parameter_marker_is_separate_from_a_subcircuit_or_instance_pin_list() {
+    let path = temp_file("params-marker.subckt");
+    fs::write(
+        &path,
+        ".SUBCKT cell in out PARAMS: gain=1\n\
+         X1 a b c child PARAMS: gain=2\n\
+         X2 a b c child W = 1u $ summary\n\
+         X3 a b c child // only a comment\n\
+         .ENDS cell\n\
+         .SUBCKT other in out gain = 1\n\
+         .ENDS other\n",
+    )
+    .unwrap();
+
+    let sf = parse_file(path).unwrap();
+    assert_eq!(sf.subcircuits[0].ports, ["in", "out"]);
+    assert_eq!(sf.subcircuits[0].raw_params, "PARAMS: gain=1");
+    for instance in &sf.subcircuits[0].elements {
+        assert_eq!(instance.nodes, ["a", "b", "c"]);
+    }
+    assert_eq!(sf.subcircuits[1].ports, ["in", "out"]);
+    assert_eq!(sf.subcircuits[1].raw_params, "gain = 1");
+}
+
+#[test]
+fn writes_untouched_passive_literals_at_full_precision() {
+    let path = temp_file("original-precision.subckt");
+    let out = temp_file("original-precision-output.subckt");
+    fs::write(
+        &path,
+        ".SUBCKT cell a b\n\
+         R1 a b 123.456789\n\
+         R2 a b 600M\n\
+         .ENDS cell\n",
+    )
+    .unwrap();
+
+    let sf = parse_file(path).unwrap();
+    write_file(&sf, &out).unwrap();
+
+    let result = fs::read_to_string(out).unwrap();
+    assert!(result.contains("R1 a b 123.456789\n"), "{result}");
+    assert!(result.contains("R2 a b 0.6\n"), "{result}");
+}
+
+#[test]
+fn detects_named_passive_values_and_positional_models() {
+    let path = temp_file("passive-grammar.subckt");
+    fs::write(
+        &path,
+        ".SUBCKT cell a b\n\
+         R1 a b R=100\n\
+         C1 a b C = 2p\n\
+         R2 a b 500 mymodel dtemp = 7\n\
+         .ENDS cell\n",
+    )
+    .unwrap();
+
+    let sf = parse_file(path).unwrap();
+    let elements = &sf.subcircuits[0].elements;
+    assert_eq!(elements[0].value, Some(100.0));
+    assert_eq!(elements[1].value, Some(2e-12));
+    assert_eq!(elements[2].value, Some(500.0));
+    assert_eq!(elements[2].model, "mymodel");
+    assert_eq!(elements[2].params["dtemp"], "7");
+}
+
+#[test]
+fn bipolar_substrate_terminal_is_protected_when_present() {
+    let path = temp_file("bipolar-substrate.subckt");
+    fs::write(
+        &path,
+        ".SUBCKT cell a b\n\
+         Q1 c b e substrate npn m=2\n\
+         Q2 c b e npn 0.5\n\
+         Q3 c b e npn OFF\n\
+         .ENDS cell\n",
+    )
+    .unwrap();
+
+    let sf = parse_file(path).unwrap();
+    let elements = &sf.subcircuits[0].elements;
+    assert_eq!(elements[0].nodes, ["c", "b", "e", "substrate"]);
+    assert_eq!(elements[1].nodes, ["c", "b", "e"]);
+    assert_eq!(elements[2].nodes, ["c", "b", "e"]);
+}
+
+#[test]
 fn protects_nodes_of_element_types_without_a_known_node_count() {
     // A transmission line's nodes must be recognised, otherwise reduction
     // eliminates them and leaves the T line pointing at nothing.

@@ -1,7 +1,7 @@
 use rcreduce::graph::{from_subcircuit, to_subcircuit};
 use rcreduce::merge::reduce_merge;
 use rcreduce::parser::{parse_file, write_file};
-use rcreduce::ticer::reduce_ticer;
+use rcreduce::ticer::{TicerOptions, reduce_ticer, reduce_ticer_with_options};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
@@ -174,11 +174,19 @@ fn ticer_pipeline_writes_valid_spice() {
 }
 
 #[test]
-fn ticer_reduces_star_and_large_mesh() {
+fn approximate_ticer_reduces_star_and_large_mesh() {
     let mut sf = parse_file(testdata("rc_star.subckt")).unwrap();
     let subckt = sf.subcircuits[0].clone();
     let mut graph = from_subcircuit(&subckt, None);
-    reduce_ticer(&mut graph, 1.0, 6);
+    reduce_ticer_with_options(
+        &mut graph,
+        TicerOptions {
+            tau_threshold: 1.0,
+            max_fill: 6,
+            approximate: true,
+            explain: false,
+        },
+    );
     assert!(!graph.nodes.contains("center"));
     assert!(graph.nodes.contains("p1"));
     assert!(graph.nodes.contains("p2"));
@@ -194,7 +202,15 @@ fn ticer_reduces_star_and_large_mesh() {
     let subckt = sf.subcircuits[0].clone();
     let mut graph = from_subcircuit(&subckt, None);
     let n_before = graph.elements.len();
-    reduce_ticer(&mut graph, 1e-6, 6);
+    reduce_ticer_with_options(
+        &mut graph,
+        TicerOptions {
+            tau_threshold: 1e-6,
+            max_fill: 6,
+            approximate: true,
+            explain: false,
+        },
+    );
     assert!(graph.elements.len() < n_before);
 
     let out = temp_file("large-ticer.subckt");
@@ -602,4 +618,232 @@ fn no_negative_passive_ever_reaches_the_output() {
             );
         }
     }
+}
+
+#[test]
+fn rejects_colliding_batch_destinations_and_writes_unrelated_inputs() {
+    let dir = temp_file("batch-collision");
+    fs::create_dir_all(dir.join("second")).unwrap();
+    let one = dir.join("cell.sp");
+    let two = dir.join("second/cell.sp");
+    let independent = dir.join("other.sp");
+    for path in [&one, &two, &independent] {
+        fs::write(path, ".subckt cell a b\nR1 a b 100\n.ends\n").unwrap();
+    }
+    let output = dir.join("output");
+    let result = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+        .args([&one, &two, &independent])
+        .arg("--output-dir")
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(!output.join("cell.sp").exists());
+    assert!(output.join("other.sp").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn rejects_output_aliases_of_source_files() {
+    let dir = temp_file("batch-alias");
+    let source = dir.join("source");
+    fs::create_dir_all(&source).unwrap();
+    let input = source.join("cell.sp");
+    let original = ".subckt cell a b\nR1 a b -100\n.ends\n";
+    fs::write(&input, original).unwrap();
+    let alias = dir.join("alias");
+    std::os::unix::fs::symlink(&source, &alias).unwrap();
+    let hardlink = dir.join("hardlink.sp");
+    fs::hard_link(&input, &hardlink).unwrap();
+    for (flag, destination) in [("--output-dir", alias), ("-o", hardlink)] {
+        let result = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+            .arg(&input)
+            .arg(flag)
+            .arg(destination)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert_eq!(fs::read_to_string(&input).unwrap(), original);
+    }
+}
+
+#[test]
+fn generated_element_names_avoid_case_insensitive_passthrough_names() {
+    let output = reduce_text(
+        "generated-names",
+        ".subckt cell a b\n\
+         cRED_0001 a b {cap}\n\
+         R1 a x 1\n\
+         C1 x 0 1f\n\
+         .ends\n",
+        &[],
+    );
+    assert_eq!(output.to_ascii_lowercase().matches("cred_0001 ").count(), 1);
+    assert!(output.contains("Cred_0002 "), "{output}");
+}
+
+#[test]
+fn cli_explains_retained_nodes_and_body_ties() {
+    let input = temp_file("explain-input.subckt");
+    let output = temp_file("explain-output.subckt");
+    fs::write(
+        &input,
+        ".subckt cell a b VSS\nR1 a x 1\nR2 x b 1\nC1 x 0 1f\n\
+         M1 a b VSS bulk NMOS\nR3 bulk VSS 1\n.ends\n",
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+        .arg(input)
+        .arg("-o")
+        .arg(output)
+        .args(["--short-body-to-rail", "--explain"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    assert_eq!(stdout.lines().count(), 1);
+    assert!(stdout.contains("\"subcircuit\":\"cell\""), "{stdout}");
+    assert!(stdout.contains("\"node\":\"x\""), "{stdout}");
+    assert!(stdout.contains("\"device\":\"M1\""), "{stdout}");
+    assert!(stdout.contains("\"rail\":\"VSS\""), "{stdout}");
+}
+
+#[test]
+fn lump_mode_contracts_cell_taps_without_losing_power_coupling() {
+    let output = reduce_text(
+        "lump-lpe",
+        ".subckt cell A Y VPWR VGND\n\
+         X1 y1 a1 p1 g1 pfet W=1U\n\
+         R1 A a1 3\nR2 Y y1 5\nR3 VPWR p1 7\nR4 VGND g1 9\n\
+         C1 a1 p1 1f\nC2 A VPWR 2f\nC3 p1 g1 4f\nC4 p1 0 5f\n\
+         .ends\n",
+        &["-a", "lump"],
+    );
+    let path = temp_file("lump-lpe-verify.sp");
+    fs::write(&path, &output).unwrap();
+    let file = parse_file(path).unwrap();
+    let elements = &file.subcircuits[0].elements;
+    assert!(
+        elements.iter().all(|element| element.element_type != "R"),
+        "{output}"
+    );
+    let caps: Vec<_> = elements
+        .iter()
+        .filter(|element| element.element_type == "C")
+        .collect();
+    assert_eq!(caps.len(), 3, "{output}");
+    for (left, right, expected) in [
+        ("A", "VPWR", 3e-15),
+        ("VPWR", "VGND", 4e-15),
+        ("VPWR", "0", 5e-15),
+    ] {
+        let found = caps
+            .iter()
+            .find(|cap| {
+                cap.nodes.iter().any(|node| node == left)
+                    && cap.nodes.iter().any(|node| node == right)
+            })
+            .unwrap_or_else(|| panic!("{output}"));
+        assert!((found.value.unwrap() - expected).abs() < 1e-27, "{output}");
+    }
+    assert!(output.contains("X1 Y A VPWR VGND pfet"), "{output}");
+}
+
+#[test]
+fn lump_mode_keeps_a_two_pin_feedthrough_as_a_pi() {
+    let output = reduce_text(
+        "lump-feedthrough",
+        ".subckt cell A Y\nR1 A tap 20\nR2 tap Y 30\nC1 tap 0 10f\n.ends\n",
+        &["--algorithm=lump"],
+    );
+    let path = temp_file("lump-feedthrough-verify.sp");
+    fs::write(&path, &output).unwrap();
+    let file = parse_file(path).unwrap();
+    let elements = &file.subcircuits[0].elements;
+    let resistors: Vec<_> = elements
+        .iter()
+        .filter(|element| element.element_type == "R")
+        .collect();
+    assert_eq!(resistors.len(), 1, "{output}");
+    assert!(
+        (resistors[0].value.unwrap() - 50.0).abs() < 1e-10,
+        "{output}"
+    );
+    assert!(
+        resistors[0].nodes.contains(&"A".to_string())
+            && resistors[0].nodes.contains(&"Y".to_string())
+    );
+    let shunts: Vec<_> = elements
+        .iter()
+        .filter(|element| element.element_type == "C")
+        .collect();
+    assert_eq!(shunts.len(), 2, "{output}");
+    assert!((shunts.iter().map(|cap| cap.value.unwrap()).sum::<f64>() - 10e-15).abs() < 1e-26);
+}
+
+#[test]
+fn ticer_and_merge_keep_resistors_used_as_current_sensors() {
+    for algorithm in ["ticer", "merge"] {
+        let output = reduce_text(
+            &format!("sensed-{algorithm}"),
+            ".subckt cell a out\n\
+             R1 a x 1\nR2 x 0 1\nB1 out 0 V=i(r1)\n\
+             .ends\n",
+            &["-a", algorithm],
+        );
+        assert!(output.contains("R1 a x 1"), "{output}");
+    }
+}
+
+#[test]
+fn body_shorting_preserves_a_global_body_node() {
+    let output = reduce_text(
+        "global-body",
+        ".global well\n.subckt cell d g s VDD\n\
+         M1 d g s WELL NMOS\nR1 well VDD 100\n\
+         .ends\n",
+        &["--short-body-to-rail"],
+    );
+    assert!(output.contains("M1 d g s WELL NMOS"), "{output}");
+}
+
+#[cfg(unix)]
+#[test]
+fn atomic_output_preserves_existing_permissions_and_refuses_symlink_destinations() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = temp_file("atomic-output");
+    fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("input.sp");
+    let target = dir.join("target.sp");
+    let link = dir.join("link.sp");
+    fs::write(&input, ".subckt cell a b\nR1 a b 1\n.ends\n").unwrap();
+    fs::write(&target, "").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    let binary = env!("CARGO_BIN_EXE_spice-subckt-rc-reduce");
+    let result = Command::new(binary)
+        .arg(&input)
+        .arg("-o")
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert_eq!(
+        fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    symlink(&target, &link).unwrap();
+    let result = Command::new(binary)
+        .arg(&input)
+        .arg("-o")
+        .arg(&link)
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(fs::symlink_metadata(link).unwrap().is_symlink());
 }

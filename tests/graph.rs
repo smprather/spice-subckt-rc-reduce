@@ -109,3 +109,30 @@ fn passthrough_elements_are_preserved_and_protected() {
     assert!(g.port_nodes.contains("net1"));
     assert!(g.port_nodes.contains("net2"));
 }
+
+#[test]
+fn spice_node_identity_is_case_insensitive() {
+    use std::fs;
+    let path = std::env::temp_dir().join(format!("rcreduce-case-{}.sp", std::process::id()));
+    fs::write(
+        &path,
+        ".SUBCKT cell IN OUT\nR1 in X 1\nR2 x out 1\nC1 x gNd 1f\nB1 out GND V=1\n.ENDS\n",
+    )
+    .unwrap();
+    let parsed = parse_file(&path).unwrap();
+    let graph = from_subcircuit(&parsed.subcircuits[0], None);
+    assert!(
+        graph
+            .elements_between("IN", "X")
+            .iter()
+            .any(|r| r.name == "R1")
+    );
+    assert!(
+        graph
+            .elements_between("X", "OUT")
+            .iter()
+            .any(|r| r.name == "R2")
+    );
+    assert_eq!(graph.nodes.len(), 4);
+    assert_eq!(graph.ground_nodes, BTreeSet::from(["gNd".to_string()]));
+}

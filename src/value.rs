@@ -107,6 +107,21 @@ fn scale_of(tail: &str) -> f64 {
     1.0
 }
 
+pub(crate) fn uses_milli_suffix(input: &str) -> bool {
+    split_number(input).is_some_and(|(_, tail)| scale_of(tail) == 1e-3)
+}
+
+/// Preserve the numeric precision of written passives, preferring the usual
+/// engineering notation when it represents the value exactly.
+pub fn format_netlist_value(value: f64) -> String {
+    let formatted = format_value(value);
+    if parse_value(&formatted) == Ok(value) {
+        formatted
+    } else {
+        format!("{value:e}")
+    }
+}
+
 pub fn format_value(value: f64) -> String {
     if value == 0.0 {
         return "0".to_string();
@@ -116,8 +131,11 @@ pub fn format_value(value: f64) -> String {
     for (threshold, divisor, suffix) in FORMAT_TABLE {
         if abs_value >= threshold * 0.9999 {
             let scaled = value / divisor;
-            if scaled == scaled.trunc() {
+            if scaled == scaled.trunc() && scaled.abs() < i64::MAX as f64 {
                 return format!("{}{}", scaled as i64, suffix);
+            }
+            if !scaled.is_finite() || scaled.abs() >= i64::MAX as f64 {
+                return format!("{value:e}");
             }
             return format!("{}{}", format_significant(scaled, 4), suffix);
         }

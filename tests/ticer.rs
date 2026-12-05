@@ -1,5 +1,7 @@
 use rcreduce::graph::{RcElement, RcGraph};
-use rcreduce::ticer::{compute_tau, reduce_ticer};
+use rcreduce::ticer::{
+    TicerOptions, TicerRetention, compute_tau, reduce_ticer, reduce_ticer_with_options,
+};
 use std::collections::BTreeSet;
 
 fn graph(ports: &[&str]) -> RcGraph {
@@ -8,9 +10,146 @@ fn graph(ports: &[&str]) -> RcGraph {
 
 fn approx(left: f64, right: f64) {
     assert!(
-        (left - right).abs() <= right.abs().max(1.0) * 1e-9,
+        (left - right).abs() <= right.abs() * 1e-9,
         "{left} != {right}"
     );
+}
+
+fn reduce_approximately(g: &mut RcGraph, tau_threshold: f64, max_fill: usize) {
+    reduce_ticer_with_options(
+        g,
+        TicerOptions {
+            tau_threshold,
+            max_fill,
+            approximate: true,
+            explain: false,
+        },
+    );
+}
+
+#[test]
+fn default_ticer_retains_a_midpoint_if_the_projected_capacitance_would_be_negative() {
+    let mut g = graph(&["a", "b"]);
+    g.add_element(RcElement::new("R1", "R", 0.01, "a", "x"));
+    g.add_element(RcElement::new("R2", "R", 0.01, "b", "x"));
+    g.add_element(RcElement::new("C1", "C", 1e-12, "x", "0"));
+
+    reduce_ticer(&mut g, 1e-14, 6);
+
+    assert!(g.nodes.contains("x"));
+    assert_eq!(g.elements.len(), 3);
+}
+
+#[test]
+fn existing_coupling_can_absorb_a_negative_capacitance_contribution() {
+    let mut g = graph(&["a", "b"]);
+    g.add_element(RcElement::new("R1", "R", 0.01, "a", "x"));
+    g.add_element(RcElement::new("R2", "R", 0.01, "b", "x"));
+    g.add_element(RcElement::new("C1", "C", 1e-12, "x", "0"));
+    g.add_element(RcElement::new("C2", "C", 0.5e-12, "a", "b"));
+
+    reduce_ticer(&mut g, 1e-14, 6);
+
+    let capacitance = |a, b| {
+        g.elements_between(a, b)
+            .iter()
+            .filter(|element| element.etype == "C")
+            .map(|element| element.value)
+            .sum::<f64>()
+    };
+    assert!(!g.nodes.contains("x"));
+    assert!((capacitance("a", "b") - 0.25e-12).abs() < 1e-26);
+    assert!((capacitance("a", "0") - 0.5e-12).abs() < 1e-26);
+    assert!((capacitance("b", "0") - 0.5e-12).abs() < 1e-26);
+}
+
+#[test]
+fn ticer_retries_a_node_when_a_later_elimination_adds_needed_coupling() {
+    let mut g = graph(&["a", "b"]);
+    g.add_element(RcElement::new("R1", "R", 0.01, "a", "x"));
+    g.add_element(RcElement::new("R2", "R", 0.01, "b", "x"));
+    g.add_element(RcElement::new("C1", "C", 1e-12, "x", "0"));
+    g.add_element(RcElement::new("R3", "R", 0.02, "a", "y"));
+    g.add_element(RcElement::new("C2", "C", 0.5e-12, "y", "b"));
+
+    reduce_ticer(&mut g, 1e-12, 6);
+
+    assert!(!g.nodes.contains("x"));
+    assert!(!g.nodes.contains("y"));
+}
+
+#[test]
+fn ticer_explains_why_internal_nodes_remain() {
+    let mut g = graph(&["a", "b", "c"]);
+    g.add_element(RcElement::new("R1", "R", 1.0, "a", "x"));
+    g.add_element(RcElement::new("R2", "R", 1.0, "b", "x"));
+    g.add_element(RcElement::new("R3", "R", 1.0, "c", "x"));
+    g.add_element(RcElement::new("R4", "R", 1.0, "a", "y"));
+    g.add_element(RcElement::new("R5", "R", 1.0, "b", "y"));
+    g.add_element(RcElement::new("C1", "C", 1e-12, "y", "0"));
+    g.add_element(RcElement::new("R6", "R", 1.0, "b", "z"));
+    g.add_element(RcElement::new("C2", "C", 1.0, "z", "0"));
+
+    let retained = reduce_ticer_with_options(
+        &mut g,
+        TicerOptions {
+            tau_threshold: 1e-9,
+            max_fill: 2,
+            approximate: false,
+            explain: true,
+        },
+    );
+
+    assert_eq!(retained.len(), 3);
+    assert_eq!(retained["x"], TicerRetention::FillLimit);
+    assert_eq!(retained["y"], TicerRetention::CapacitanceProjection);
+    assert_eq!(retained["z"], TicerRetention::TimeConstant);
+}
+
+#[test]
+fn a_supply_capacitor_keeps_its_other_plate() {
+    let mut g = RcGraph::new(
+        ["a", "vdd"].map(str::to_owned).to_vec(),
+        Some(BTreeSet::from(["0".to_owned(), "vdd".to_owned()])),
+    );
+    g.add_element(RcElement::new("R1", "R", 1.0, "a", "x"));
+    g.add_element(RcElement::new("C1", "C", 1e-15, "x", "vdd"));
+    g.add_element(RcElement::new("C2", "C", 1e-15, "a", "0"));
+
+    let mut approximate = g.clone();
+    reduce_ticer(&mut g, 1e-14, 6);
+    reduce_approximately(&mut approximate, 1e-14, 6);
+
+    for reduced in [&g, &approximate] {
+        assert!(!reduced.nodes.contains("x"));
+        approx(reduced.elements_between("a", "vdd")[0].value, 1e-15);
+        assert_eq!(reduced.elements["C2"].value, 1e-15);
+    }
+}
+
+#[test]
+fn ticer_collapses_a_resistor_only_chain() {
+    let mut g = graph(&["a", "b"]);
+    g.add_element(RcElement::new("R1", "R", 100.0, "a", "x"));
+    g.add_element(RcElement::new("R2", "R", 200.0, "b", "x"));
+
+    reduce_ticer(&mut g, 1e-14, 6);
+
+    assert!(!g.nodes.contains("x"));
+    approx(g.elements_between("a", "b")[0].value, 300.0);
+}
+
+#[test]
+fn unrepresentable_resistance_keeps_both_resistive_paths() {
+    let mut g = graph(&["a", "b"]);
+    g.add_element(RcElement::new("R1", "R", f64::MAX, "a", "x"));
+    g.add_element(RcElement::new("R2", "R", f64::MAX, "b", "x"));
+    g.add_element(RcElement::new("C1", "C", 1e-310, "x", "0"));
+
+    reduce_ticer(&mut g, 1e14, 6);
+
+    assert!(g.nodes.contains("x"));
+    assert_eq!(g.elements.len(), 3);
 }
 
 #[test]
@@ -47,7 +186,6 @@ fn eliminates_degree_one_and_two_nodes() {
     let mut g = graph(&["a", "b"]);
     g.add_element(RcElement::new("R1", "R", 100.0, "a", "n1"));
     g.add_element(RcElement::new("R2", "R", 200.0, "n1", "b"));
-    g.add_element(RcElement::new("C1", "C", 1e-15, "n1", "0"));
     reduce_ticer(&mut g, 1e-6, 6);
     assert!(!g.nodes.contains("n1"));
     let resistors: Vec<_> = g
@@ -65,7 +203,6 @@ fn eliminates_degree_three_y_to_delta() {
     g.add_element(RcElement::new("R1", "R", 100.0, "p1", "center"));
     g.add_element(RcElement::new("R2", "R", 100.0, "p2", "center"));
     g.add_element(RcElement::new("R3", "R", 100.0, "p3", "center"));
-    g.add_element(RcElement::new("C1", "C", 1e-15, "center", "0"));
     reduce_ticer(&mut g, 1.0, 6);
     assert!(!g.nodes.contains("center"));
     let resistors: Vec<_> = g
@@ -101,7 +238,8 @@ fn redistributes_capacitance() {
     g.add_element(RcElement::new("R1", "R", 100.0, "a", "n1"));
     g.add_element(RcElement::new("R2", "R", 100.0, "n1", "b"));
     g.add_element(RcElement::new("C1", "C", 2e-12, "n1", "0"));
-    reduce_ticer(&mut g, 1.0, 6);
+    reduce_approximately(&mut g, 1.0, 6);
+    assert!(!g.nodes.contains("n1"));
     let total_cap: f64 = g
         .elements
         .values()
@@ -140,9 +278,10 @@ fn new_ground_capacitance_uses_an_existing_ground_net() {
     g.add_element(RcElement::new("R1", "R", 100.0, "in", "n1"));
     g.add_element(RcElement::new("R2", "R", 100.0, "n1", "out"));
     g.add_element(RcElement::new("C1", "C", 1e-15, "n1", "VSS"));
-    reduce_ticer(&mut g, 1e-12, 6);
+    reduce_approximately(&mut g, 1e-12, 6);
 
     assert!(!g.nodes.contains("0"));
+    assert!(!g.nodes.contains("n1"));
     let ground_caps: f64 = g
         .elements
         .values()
@@ -161,14 +300,14 @@ fn coupling_capacitance_stays_coupled_to_the_far_node() {
     g.add_element(RcElement::new("Cc", "C", 5e-15, "n1", "n2"));
     g.add_element(RcElement::new("R3", "R", 1e6, "n2", "out"));
     g.add_element(RcElement::new("C2", "C", 1e-15, "n2", "0"));
-    reduce_ticer(&mut g, 1e-12, 6);
+    reduce_approximately(&mut g, 1e-12, 6);
 
     assert!(!g.nodes.contains("n1"));
     approx(g.total_capacitance_at("n2"), 6e-15);
 }
 
 #[test]
-fn eliminated_resistors_carry_model_and_temperature_coefficients() {
+fn eliminated_series_resistors_carry_temperature_coefficients() {
     let mut g = graph(&["in", "out"]);
     let params = || {
         let mut p = std::collections::BTreeMap::new();
@@ -181,7 +320,7 @@ fn eliminated_resistors_carry_model_and_temperature_coefficients() {
         100.0,
         "in",
         "n1",
-        "res_mod",
+        "",
         params(),
     ));
     g.add_element(RcElement::with_model_params(
@@ -190,10 +329,9 @@ fn eliminated_resistors_carry_model_and_temperature_coefficients() {
         300.0,
         "n1",
         "out",
-        "res_mod",
+        "",
         params(),
     ));
-    g.add_element(RcElement::new("C1", "C", 1e-15, "n1", "0"));
     reduce_ticer(&mut g, 1e-12, 6);
 
     let merged = g
@@ -202,8 +340,7 @@ fn eliminated_resistors_carry_model_and_temperature_coefficients() {
         .find(|e| e.etype == "R")
         .expect("series resistor survives");
     approx(merged.value, 400.0);
-    assert_eq!(merged.model, "res_mod");
-    assert_eq!(merged.params.get("TC1").map(String::as_str), Some("0.0001"));
+    approx(merged.params["TC1"].parse().unwrap(), 0.0001);
 }
 
 #[test]
@@ -229,7 +366,8 @@ fn never_creates_a_negative_or_infinite_resistance() {
             g.add_element(RcElement::new(&format!("R{i}"), "R", r, port, "ctr"));
         }
         g.add_element(RcElement::new("Cc", "C", 1e-15, "ctr", "0"));
-        reduce_ticer(&mut g, 1.0, 10_000);
+        reduce_approximately(&mut g, 1.0, 10_000);
+        assert!(!g.nodes.contains("ctr"), "trial {trial}");
 
         for elem in g.elements.values() {
             assert!(

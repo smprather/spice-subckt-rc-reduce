@@ -128,3 +128,45 @@ fn body_shorting_leaves_bodies_with_no_supply_of_their_own_alone() {
 
     assert_eq!(shorted.elements[0].nodes[3], "floatwell");
 }
+
+#[test]
+fn body_shorting_ignores_unknown_four_pin_wrappers_and_uses_the_local_tap() {
+    let path = temp_file("local-tap.subckt");
+    fs::write(
+        &path,
+        ".SUBCKT cell d g s VDD VSS\n\
+         X1 d g s b child\n\
+         M1 d g s b NMOS\n\
+         R1 b VSS 1\n\
+         R2 VDD VSS 10k\n\
+         .ENDS\n",
+    )
+    .unwrap();
+    let parsed = parse_file(path).unwrap();
+    let subckt = &parsed.subcircuits[0];
+    let mut shorts = ResistorShorts::new(subckt);
+    let supplies = BTreeSet::from(["VDD".to_string(), "VSS".to_string()]);
+    let result = short_fet_bodies_to_ports(subckt, &mut shorts, &supplies);
+    assert_eq!(result.elements[0].nodes[3], "b");
+    assert_eq!(result.elements[1].nodes[3], "VSS");
+}
+
+#[test]
+fn body_shorting_leaves_two_local_rail_paths_ambiguous() {
+    let path = temp_file("ambiguous-tap.subckt");
+    fs::write(
+        &path,
+        ".SUBCKT cell d g s VDD VSS\n\
+         M1 d g s b NMOS\n\
+         R1 b vSs 1\n\
+         R2 b VDD 2\n\
+         .ENDS\n",
+    )
+    .unwrap();
+    let parsed = parse_file(path).unwrap();
+    let subckt = &parsed.subcircuits[0];
+    let mut shorts = ResistorShorts::new(subckt);
+    let supplies = BTreeSet::from(["VDD".to_string(), "VSS".to_string()]);
+    let result = short_fet_bodies_to_ports(subckt, &mut shorts, &supplies);
+    assert_eq!(result.elements[0].nodes[3], "b");
+}

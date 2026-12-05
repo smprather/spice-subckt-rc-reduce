@@ -1,354 +1,419 @@
-use crate::graph::{RcElement, RcGraph, merge_params};
+use crate::graph::{RcElement, RcGraph};
+use crate::merge::{
+    has_temperature_params, is_simple_capacitor, linear_resistance, parallel_resistance,
+    temperature_params,
+};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 
-/// Called once per node up front and again for every neighbour of each
-/// eliminated node, so it reads borrowed elements rather than cloning them.
+#[derive(Clone, Copy, Debug)]
+pub struct TicerOptions {
+    /// Eliminate internal nodes whose local time constant is below this value.
+    pub tau_threshold: f64,
+    /// Limit resistor replacements for each star with three or more branches.
+    pub max_fill: usize,
+    /// Redistribute capacitance without preserving the first admittance moment.
+    pub approximate: bool,
+    /// Return the reason for retaining each remaining internal node.
+    pub explain: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TicerRetention {
+    TimeConstant,
+    NoResistivePath,
+    FillLimit,
+    NonPositiveResistance,
+    UnsupportedPassive,
+    CapacitanceProjection,
+    NumericRange,
+}
+
+impl TicerRetention {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::TimeConstant => "time-constant",
+            Self::NoResistivePath => "no-resistive-path",
+            Self::FillLimit => "fill-limit",
+            Self::NonPositiveResistance => "non-positive-resistance",
+            Self::UnsupportedPassive => "unsupported-passive",
+            Self::CapacitanceProjection => "capacitance-projection",
+            Self::NumericRange => "numeric-range",
+        }
+    }
+}
+
 pub fn compute_tau(graph: &RcGraph, node: &str) -> f64 {
-    let mut c_node = 0.0;
-    let mut g_sum = 0.0;
-    let mut has_resistor = false;
+    match candidate_tau(graph, node) {
+        Ok(tau) if tau > 0.0 => tau,
+        _ => f64::INFINITY,
+    }
+}
 
-    for elem in graph.iter_elements_at(node) {
-        match elem.etype.as_str() {
-            "C" => c_node += elem.value,
+fn candidate_tau(graph: &RcGraph, node: &str) -> Result<f64, TicerRetention> {
+    let mut capacitance = 0.0;
+    let mut conductance = 0.0;
+
+    for element in graph.iter_elements_at(node) {
+        match element.etype.as_str() {
+            "C" if is_simple_capacitor(element) => {
+                if element.node_a != element.node_b {
+                    capacitance += element.value;
+                }
+            }
+            "R" if element.value <= 0.0 => return Err(TicerRetention::NonPositiveResistance),
             "R" => {
-                has_resistor = true;
-                if elem.value > 0.0 {
-                    g_sum += 1.0 / elem.value;
+                let resistance =
+                    linear_resistance(element).ok_or(TicerRetention::UnsupportedPassive)?;
+                if element.node_a != element.node_b {
+                    conductance += 1.0 / resistance;
                 }
             }
-            _ => {}
+            _ => return Err(TicerRetention::UnsupportedPassive),
         }
     }
-
-    if !has_resistor || c_node <= 0.0 || g_sum <= 0.0 {
-        return f64::INFINITY;
+    if conductance == 0.0 {
+        return Err(TicerRetention::NoResistivePath);
     }
-
-    (1.0 / g_sum) * c_node
+    let tau = capacitance / conductance;
+    if conductance.is_finite() && tau.is_finite() {
+        Ok(tau)
+    } else {
+        Err(TicerRetention::NumericRange)
+    }
 }
 
+/// Reduce a passive RC network while preserving its DC and first-order
+/// admittance at the remaining nodes, at nominal temperature.
 pub fn reduce_ticer(graph: &mut RcGraph, tau_threshold: f64, max_fill: usize) {
-    let mut heap = BinaryHeap::new();
-    let mut counter = 0usize;
-    let mut node_version: BTreeMap<String, usize> = BTreeMap::new();
-
-    for node in graph.nodes.iter() {
-        if !graph.is_internal(node) {
-            continue;
-        }
-        let tau = compute_tau(graph, node);
-        node_version.insert(node.clone(), counter);
-        heap.push(HeapEntry {
-            tau,
-            counter,
-            node: node.clone(),
-        });
-        counter += 1;
-    }
-
-    while let Some(entry) = heap.pop() {
-        if !graph.nodes.contains(&entry.node) {
-            continue;
-        }
-        if node_version.get(&entry.node) != Some(&entry.counter) {
-            continue;
-        }
-        if !graph.is_internal(&entry.node) {
-            continue;
-        }
-        // The heap is ordered by tau, so nothing further down can qualify.
-        if entry.tau >= tau_threshold {
-            break;
-        }
-
-        let affected = graph.neighbors(&entry.node);
-        if !eliminate_node(graph, &entry.node, max_fill) {
-            continue;
-        }
-
-        for neighbor in affected {
-            if !graph.nodes.contains(&neighbor) || !graph.is_internal(&neighbor) {
-                continue;
-            }
-            let tau = compute_tau(graph, &neighbor);
-            node_version.insert(neighbor.clone(), counter);
-            heap.push(HeapEntry {
-                tau,
-                counter,
-                node: neighbor,
-            });
-            counter += 1;
-        }
-    }
+    reduce_ticer_with_options(
+        graph,
+        TicerOptions {
+            tau_threshold,
+            max_fill,
+            approximate: false,
+            explain: false,
+        },
+    );
 }
 
-/// One resistive branch out of the node being eliminated: the total conductance
-/// toward a neighbor plus the resistors that make it up, so model names and
-/// temperature coefficients can be carried into the replacement elements.
+pub fn reduce_ticer_with_options(
+    graph: &mut RcGraph,
+    options: TicerOptions,
+) -> BTreeMap<String, TicerRetention> {
+    let mut candidates = Candidates::default();
+    for node in &graph.nodes {
+        candidates.schedule(graph, node, options);
+    }
+
+    while let Some(entry) = candidates.heap.pop() {
+        if candidates.versions.get(&entry.node) != Some(&entry.counter) {
+            continue;
+        }
+
+        let mut affected = graph.neighbors(&entry.node);
+        match eliminate_node(graph, &entry.node, options) {
+            Ok(increased_caps) => {
+                candidates.versions.remove(&entry.node);
+                for pair in increased_caps {
+                    if let Some(waiting) = candidates.blocked_by_pair.remove(&pair) {
+                        affected.extend(waiting.into_iter().filter_map(|(node, version)| {
+                            (candidates.versions.get(&node) == Some(&version)).then_some(node)
+                        }));
+                    }
+                }
+                for neighbor in affected {
+                    candidates.schedule(graph, &neighbor, options);
+                }
+            }
+            Err(Blocked::Reason(reason)) => {
+                candidates.record(&entry.node, reason, options.explain);
+            }
+            Err(Blocked::InsufficientCapacitance(pair)) => {
+                candidates
+                    .blocked_by_pair
+                    .entry(pair)
+                    .or_default()
+                    .insert(entry.node.clone(), entry.counter);
+                candidates.record(
+                    &entry.node,
+                    TicerRetention::CapacitanceProjection,
+                    options.explain,
+                );
+            }
+        }
+    }
+
+    candidates.reasons
+}
+
+type Pair = (String, String);
+
 #[derive(Default)]
-struct Branch {
-    conductance: f64,
-    resistors: Vec<RcElement>,
+struct Candidates {
+    heap: BinaryHeap<HeapEntry>,
+    counter: usize,
+    versions: BTreeMap<String, usize>,
+    reasons: BTreeMap<String, TicerRetention>,
+    blocked_by_pair: BTreeMap<Pair, BTreeMap<String, usize>>,
 }
 
-fn eliminate_node(graph: &mut RcGraph, node: &str, max_fill: usize) -> bool {
-    let resistors = graph.resistors_at(node);
-    let caps = graph.capacitors_at(node);
-
-    // A non-positive resistance has no meaningful conductance, and eliminating
-    // through one yields an infinite or negative replacement. Extraction tools
-    // do emit these occasionally, so leave such a node exactly as it is rather
-    // than writing out a garbage element.
-    if resistors.iter().any(|resistor| resistor.value <= 0.0) {
-        return false;
-    }
-
-    let mut branches: BTreeMap<String, Branch> = BTreeMap::new();
-    for resistor in &resistors {
-        let other = if resistor.node_a == node {
-            &resistor.node_b
-        } else {
-            &resistor.node_a
-        };
-        if other == node {
-            continue;
-        }
-        let conductance = if resistor.value > 0.0 {
-            1.0 / resistor.value
-        } else {
-            0.0
-        };
-        let branch = branches.entry(other.clone()).or_default();
-        branch.conductance += conductance;
-        branch.resistors.push(resistor.clone());
-    }
-
-    let neighbors: Vec<String> = branches.keys().cloned().collect();
-    let degree = neighbors.len();
-
-    if degree == 0 {
-        for cap in caps {
-            graph.remove_element(&cap.name);
-        }
-        for resistor in resistors {
-            graph.remove_element(&resistor.name);
-        }
-        graph.nodes.remove(node);
-        graph.adjacency.remove(node);
-        return true;
-    }
-
-    if degree >= 4 {
-        let new_edges = degree * (degree - 1) / 2;
-        if new_edges > max_fill {
-            return false;
-        }
-    }
-
-    let g_sum: f64 = branches.values().map(|branch| branch.conductance).sum();
-    if g_sum <= 0.0 {
-        return false;
-    }
-
-    // Capacitance splits into charge held against ground and charge coupled to
-    // other signal nets. Both are redistributed to the resistive neighbors in
-    // proportion to conductance; coupling stays coupled to the same far node so
-    // that node keeps its total capacitance.
-    let mut grounded_c = 0.0;
-    let mut coupled_c: BTreeMap<String, f64> = BTreeMap::new();
-    for cap in &caps {
-        let other = if cap.node_a == node {
-            &cap.node_b
-        } else {
-            &cap.node_a
-        };
-        if other == node {
-            continue;
-        }
-        if graph.is_ground(other) {
-            grounded_c += cap.value;
-        } else {
-            *coupled_c.entry(other.clone()).or_insert(0.0) += cap.value;
-        }
-    }
-
-    for resistor in &resistors {
-        graph.remove_element(&resistor.name);
-    }
-    for cap in &caps {
-        graph.remove_element(&cap.name);
-    }
-
-    for (neighbor, branch) in &branches {
-        let share = branch.conductance / g_sum;
-        if share <= 0.0 {
-            continue;
-        }
-        if grounded_c > 0.0 {
-            add_cap_to_ground(graph, neighbor, grounded_c * share);
-        }
-        for (far, value) in &coupled_c {
-            let coupled_share = value * share;
-            if coupled_share <= 0.0 {
-                continue;
-            }
-            if graph.is_ground(far) {
-                add_cap_to_ground(graph, neighbor, coupled_share);
-            } else {
-                add_cap_between(graph, neighbor, far, coupled_share);
-            }
-        }
-    }
-
-    if degree == 2 {
-        let n1 = &neighbors[0];
-        let n2 = &neighbors[1];
-        let r_new = 1.0 / branches[n1].conductance + 1.0 / branches[n2].conductance;
-        if r_new > 0.0 && r_new.is_finite() {
-            let (model, params) = merge_branch_params(&[&branches[n1], &branches[n2]]);
-            let name = graph.new_name("R");
-            graph.add_element(RcElement::with_model_params(
-                &name, "R", r_new, n1, n2, &model, params,
-            ));
-        }
-    } else if degree >= 3 {
-        for i in 0..neighbors.len() {
-            for j in i + 1..neighbors.len() {
-                let ni = &neighbors[i];
-                let nj = &neighbors[j];
-                let gi = branches[ni].conductance;
-                let gj = branches[nj].conductance;
-                if gi <= 0.0 || gj <= 0.0 {
-                    continue;
-                }
-                let r_new = g_sum / (gi * gj);
-                if r_new > 0.0 && r_new.is_finite() {
-                    let (model, params) = merge_branch_params(&[&branches[ni], &branches[nj]]);
-                    let name = graph.new_name("R");
-                    graph.add_element(RcElement::with_model_params(
-                        &name, "R", r_new, ni, nj, &model, params,
-                    ));
-                }
-            }
-        }
-    }
-
-    combine_parallel_resistors_at_neighbors(graph, &neighbors);
-    graph.nodes.remove(node);
-    graph.adjacency.remove(node);
-    true
-}
-
-/// Model name and resistance-weighted params for the resistors that the new
-/// element replaces. Series resistances add, so weighting by resistance is what
-/// keeps temperature coefficients consistent.
-fn merge_branch_params(branches: &[&Branch]) -> (String, BTreeMap<String, String>) {
-    let resistors: Vec<RcElement> = branches
-        .iter()
-        .flat_map(|branch| branch.resistors.iter().cloned())
-        .collect();
-    let weights: Vec<f64> = resistors.iter().map(|resistor| resistor.value).collect();
-    merge_params(&resistors, &weights)
-}
-
-fn add_cap_to_ground(graph: &mut RcGraph, node: &str, cap_value: f64) {
-    // Charge assigned to ground itself has nowhere to go.
-    if graph.is_ground(node) {
-        return;
-    }
-
-    let incident: Vec<String> = graph
-        .adjacency
-        .get(node)
-        .map(|adj| adj.iter().cloned().collect())
-        .unwrap_or_default();
-
-    for name in incident {
-        let Some(elem) = graph.elements.get(&name) else {
-            continue;
-        };
-        if elem.etype != "C" {
-            continue;
-        }
-        let other = if elem.node_a == node {
-            &elem.node_b
-        } else {
-            &elem.node_a
-        };
-        if graph.is_ground(other) {
-            if let Some(elem) = graph.elements.get_mut(&name) {
-                elem.value += cap_value;
-            }
+impl Candidates {
+    fn schedule(&mut self, graph: &RcGraph, node: &str, options: TicerOptions) {
+        if !graph.nodes.contains(node) || !graph.is_internal(node) {
             return;
         }
-    }
-
-    let ground = graph.ground_reference().unwrap_or("0").to_string();
-    let name = graph.new_name("C");
-    graph.add_element(RcElement::new(&name, "C", cap_value, node, &ground));
-}
-
-/// Adds coupling capacitance between two signal nets, folding it into an
-/// existing capacitor when one is already there.
-fn add_cap_between(graph: &mut RcGraph, node_a: &str, node_b: &str, cap_value: f64) {
-    // Both plates on one net: the capacitor is shorted out.
-    if node_a == node_b {
-        return;
-    }
-
-    let existing = graph
-        .elements_between(node_a, node_b)
-        .into_iter()
-        .find(|elem| elem.etype == "C");
-    if let Some(existing) = existing
-        && let Some(elem) = graph.elements.get_mut(&existing.name)
-    {
-        elem.value += cap_value;
-        return;
-    }
-
-    let name = graph.new_name("C");
-    graph.add_element(RcElement::new(&name, "C", cap_value, node_a, node_b));
-}
-
-fn combine_parallel_resistors_at_neighbors(graph: &mut RcGraph, neighbors: &[String]) {
-    for i in 0..neighbors.len() {
-        for j in i + 1..neighbors.len() {
-            let ni = &neighbors[i];
-            let nj = &neighbors[j];
-            let resistors: Vec<RcElement> = graph
-                .elements_between(ni, nj)
-                .into_iter()
-                .filter(|elem| elem.etype == "R")
-                .collect();
-            if resistors.len() < 2 || resistors.iter().any(|elem| elem.value <= 0.0) {
-                continue;
+        match candidate_tau(graph, node) {
+            Ok(tau) if tau < options.tau_threshold => {
+                self.versions.insert(node.to_owned(), self.counter);
+                self.heap.push(HeapEntry {
+                    tau,
+                    counter: self.counter,
+                    node: node.to_owned(),
+                });
+                self.counter += 1;
+                if options.explain {
+                    self.reasons.remove(node);
+                }
             }
-            let g_total: f64 = resistors.iter().map(|resistor| 1.0 / resistor.value).sum();
-            if g_total <= 0.0 || !g_total.is_finite() {
-                continue;
+            result => {
+                self.versions.remove(node);
+                let reason = result.err().unwrap_or(TicerRetention::TimeConstant);
+                self.record(node, reason, options.explain);
             }
-            let weights: Vec<f64> = resistors
-                .iter()
-                .map(|resistor| 1.0 / resistor.value)
-                .collect();
-            let (model, params) = merge_params(&resistors, &weights);
-            for resistor in &resistors {
-                graph.remove_element(&resistor.name);
-            }
-            let name = graph.new_name("R");
-            graph.add_element(RcElement {
-                name,
-                etype: "R".to_string(),
-                value: 1.0 / g_total,
-                node_a: ni.clone(),
-                node_b: nj.clone(),
-                model,
-                params,
-            });
         }
+    }
+
+    fn record(&mut self, node: &str, reason: TicerRetention, explain: bool) {
+        if explain {
+            self.reasons.insert(node.to_owned(), reason);
+        }
+    }
+}
+
+enum Blocked {
+    Reason(TicerRetention),
+    InsufficientCapacitance(Pair),
+}
+
+impl From<TicerRetention> for Blocked {
+    fn from(reason: TicerRetention) -> Self {
+        Self::Reason(reason)
+    }
+}
+
+fn eliminate_node(
+    graph: &mut RcGraph,
+    node: &str,
+    options: TicerOptions,
+) -> Result<Vec<Pair>, Blocked> {
+    let resistors = graph.resistors_at(node);
+    let caps = graph.capacitors_at(node);
+    let mut branches = BTreeMap::<&str, f64>::new();
+    for resistor in &resistors {
+        let other = opposite_terminal(resistor, node);
+        if other != node {
+            let resistance =
+                linear_resistance(resistor).ok_or(TicerRetention::UnsupportedPassive)?;
+            *branches.entry(other).or_default() += 1.0 / resistance;
+        }
+    }
+
+    let degree = branches.len();
+    if degree >= 3 && degree.saturating_mul(degree - 1) / 2 > options.max_fill {
+        return Err(TicerRetention::FillLimit.into());
+    }
+    let conductance: f64 = branches.values().sum();
+    if conductance <= 0.0 || !conductance.is_finite() {
+        return Err(TicerRetention::NumericRange.into());
+    }
+
+    let has_temperature = resistors.iter().any(has_temperature_params);
+    if has_temperature && degree > 1 && (degree != 2 || resistors.len() != 2) {
+        return Err(TicerRetention::UnsupportedPassive.into());
+    }
+    let params = if has_temperature && degree == 2 {
+        let weights: Vec<f64> = resistors
+            .iter()
+            .map(|resistor| linear_resistance(resistor).unwrap_or_default())
+            .collect();
+        temperature_params(&resistors, &weights)
+    } else {
+        BTreeMap::new()
+    };
+    let branch_list: Vec<_> = branches.into_iter().collect();
+    let mut new_resistors = Vec::new();
+    for (index, &(left, g_left)) in branch_list.iter().enumerate() {
+        for &(right, g_right) in &branch_list[index + 1..] {
+            let g = g_left.min(g_right) * (g_left.max(g_right) / conductance);
+            let resistance = 1.0 / g;
+            if resistance <= 0.0 || !resistance.is_finite() {
+                return Err(TicerRetention::NumericRange.into());
+            }
+            new_resistors.push((left, right, resistance));
+        }
+    }
+
+    let capacitance_updates = plan_capacitance(
+        graph,
+        node,
+        &branch_list,
+        conductance,
+        &caps,
+        options.approximate,
+    )?;
+
+    for element in resistors.iter().chain(&caps) {
+        graph.remove_element(&element.name);
+    }
+    let mut increased_caps = Vec::new();
+    for update in capacitance_updates {
+        update.apply(graph, &mut increased_caps);
+    }
+
+    for (left, right, resistance) in new_resistors {
+        let name = graph.new_name("R");
+        let mut resistor =
+            RcElement::with_model_params(&name, "R", resistance, left, right, "", params.clone());
+        let mut existing = graph.elements_between(left, right);
+        existing.retain(|element| element.etype == "R");
+        if !existing.is_empty() {
+            existing.push(resistor.clone());
+            if let Some((value, params)) = parallel_resistance(&existing) {
+                for element in &existing[..existing.len() - 1] {
+                    graph.remove_element(&element.name);
+                }
+                resistor.value = value;
+                resistor.params = params;
+            }
+        }
+        graph.add_element(resistor);
+    }
+    graph.nodes.remove(node);
+    graph.adjacency.remove(node);
+    Ok(increased_caps)
+}
+
+struct CapacitanceUpdate {
+    pair: Pair,
+    existing: Vec<RcElement>,
+    value: f64,
+    increased: bool,
+}
+
+impl CapacitanceUpdate {
+    fn apply(self, graph: &mut RcGraph, increased_caps: &mut Vec<Pair>) {
+        if let Some((first, rest)) = self.existing.split_first() {
+            if self.value == 0.0 {
+                graph.remove_element(&first.name);
+            } else if let Some(capacitor) = graph.elements.get_mut(&first.name) {
+                capacitor.value = self.value;
+            }
+            for capacitor in rest {
+                graph.remove_element(&capacitor.name);
+            }
+        } else if self.value > 0.0 {
+            let name = graph.new_name("C");
+            graph.add_element(RcElement::new(
+                &name,
+                "C",
+                self.value,
+                &self.pair.0,
+                &self.pair.1,
+            ));
+        }
+
+        if self.increased {
+            increased_caps.push(self.pair);
+        }
+    }
+}
+
+fn plan_capacitance(
+    graph: &RcGraph,
+    node: &str,
+    branches: &[(&str, f64)],
+    conductance: f64,
+    caps: &[RcElement],
+    approximate: bool,
+) -> Result<Vec<CapacitanceUpdate>, Blocked> {
+    if caps.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut deltas = BTreeMap::<(&str, &str), f64>::new();
+    let mut total_capacitance = 0.0;
+    let weights: Vec<_> = branches
+        .iter()
+        .map(|&(neighbor, branch)| (neighbor, branch / conductance))
+        .collect();
+
+    for cap in caps {
+        let far = opposite_terminal(cap, node);
+        if far == node {
+            continue;
+        }
+        total_capacitance += cap.value;
+        for &(neighbor, weight) in &weights {
+            if far != neighbor {
+                *deltas.entry(ordered_pair(far, neighbor)).or_default() += cap.value * weight;
+            }
+        }
+    }
+
+    if !approximate {
+        // At DC the eliminated node voltage is the conductance-weighted
+        // combination of its neighbours. Substitute that voltage into each
+        // capacitor's energy. The projected capacitance also contributes
+        // -C*w_i*w_j between each pair of resistive neighbours.
+        for (index, &(left, left_weight)) in weights.iter().enumerate() {
+            for &(right, right_weight) in &weights[index + 1..] {
+                *deltas.entry((left, right)).or_default() -=
+                    total_capacitance * left_weight * right_weight;
+            }
+        }
+    }
+
+    deltas
+        .into_iter()
+        .filter(|&(_, delta)| delta != 0.0)
+        .map(|((left, right), delta)| {
+            let pair = (left.to_owned(), right.to_owned());
+            let existing: Vec<_> = graph
+                .elements_between(left, right)
+                .into_iter()
+                .filter(|element| element.etype == "C" && is_simple_capacitor(element))
+                .collect();
+            let present: f64 = existing.iter().map(|capacitor| capacitor.value).sum();
+            let value = present + delta;
+            if !value.is_finite() {
+                return Err(TicerRetention::NumericRange.into());
+            }
+            if value < 0.0 {
+                return Err(Blocked::InsufficientCapacitance(pair));
+            }
+            Ok(CapacitanceUpdate {
+                pair,
+                existing,
+                value,
+                increased: value > present && !approximate,
+            })
+        })
+        .collect()
+}
+
+fn opposite_terminal<'a>(element: &'a RcElement, node: &str) -> &'a str {
+    if element.node_a == node {
+        &element.node_b
+    } else {
+        &element.node_a
+    }
+}
+
+fn ordered_pair<'a>(left: &'a str, right: &'a str) -> (&'a str, &'a str) {
+    if left < right {
+        (left, right)
+    } else {
+        (right, left)
     }
 }
 

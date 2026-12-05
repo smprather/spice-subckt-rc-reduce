@@ -1,43 +1,194 @@
 use crate::parser::{Element, Subcircuit};
-use std::collections::{BTreeMap, BTreeSet};
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-/// Nodes grouped by the nets that resistors short together. Building this walks
-/// every element, so callers that need both queries should build it once and
-/// reuse it rather than paying for two passes.
+pub const DEFAULT_BODY_MAX_RESISTANCE: f64 = 2_500.0;
+
+/// Bounded resistor paths from declared ports, computed once per port on demand.
 pub struct ResistorShorts {
-    uf: UnionFind,
+    ports: BTreeSet<String>,
+    boundaries: BTreeSet<String>,
+    neighbors: BTreeMap<String, Vec<(String, f64)>>,
+    paths: BTreeMap<String, BTreeMap<String, f64>>,
+    max_resistance: f64,
+    extra_fet_models: BTreeSet<String>,
 }
 
 impl ResistorShorts {
     pub fn new(subckt: &Subcircuit) -> Self {
+        Self::with_options(
+            subckt,
+            DEFAULT_BODY_MAX_RESISTANCE,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+        )
+    }
+
+    pub fn with_options(
+        subckt: &Subcircuit,
+        max_resistance: f64,
+        extra_fet_models: &BTreeSet<String>,
+        globals: &BTreeSet<String>,
+    ) -> Self {
+        let mut neighbors: BTreeMap<String, Vec<(String, f64)>> = BTreeMap::new();
+        for element in &subckt.elements {
+            if element.element_type != "R"
+                || !element.model.is_empty()
+                || !element.params.is_empty()
+            {
+                continue;
+            }
+            let (Some(resistance), [left, right]) = (element.value, element.nodes.as_slice())
+            else {
+                continue;
+            };
+            if !resistance.is_finite() || resistance < 0.0 || resistance > max_resistance {
+                continue;
+            }
+            let left = left.to_ascii_lowercase();
+            let right = right.to_ascii_lowercase();
+            neighbors
+                .entry(left.clone())
+                .or_default()
+                .push((right.clone(), resistance));
+            neighbors.entry(right).or_default().push((left, resistance));
+        }
+        let ports: BTreeSet<_> = subckt
+            .ports
+            .iter()
+            .map(|port| port.to_ascii_lowercase())
+            .collect();
+        let boundaries = ports
+            .iter()
+            .cloned()
+            .chain(globals.iter().map(|node| node.to_ascii_lowercase()))
+            .chain(
+                subckt
+                    .elements
+                    .iter()
+                    .filter(|element| element.name.eq_ignore_ascii_case(".global"))
+                    .flat_map(|element| element.nodes.iter().map(|node| node.to_ascii_lowercase())),
+            )
+            .chain(["0".to_string()])
+            .collect();
         Self {
-            uf: build_resistor_short_union(subckt),
+            ports,
+            boundaries,
+            neighbors,
+            paths: BTreeMap::new(),
+            max_resistance,
+            extra_fet_models: extra_fet_models
+                .iter()
+                .map(|model| model.to_ascii_lowercase())
+                .collect(),
         }
     }
 
     pub fn body_connected_ports(&mut self, subckt: &Subcircuit) -> BTreeSet<String> {
-        let body_roots: BTreeSet<String> = subckt
+        let bodies: BTreeSet<String> = subckt
             .elements
             .iter()
-            .filter_map(fet_body_node)
-            .map(|node| self.uf.find(&node))
+            .filter_map(|element| fet_body_node(element, &self.extra_fet_models))
+            .map(str::to_ascii_lowercase)
             .collect();
-
+        if bodies.is_empty() {
+            return BTreeSet::new();
+        }
         subckt
             .ports
             .iter()
-            .filter(|port| body_roots.contains(&self.uf.find(port)))
+            .filter(|port| {
+                self.paths_from(&port.to_ascii_lowercase())
+                    .keys()
+                    .any(|node| bodies.contains(node))
+            })
             .cloned()
             .collect()
     }
 
-    /// The one candidate port that `node` is resistor-shorted to, if any.
+    /// Returns a port only when the body has a local path to a single candidate.
     pub fn port_shorted_to(&mut self, node: &str, candidates: &BTreeSet<String>) -> Option<String> {
-        let root = self.uf.find(node);
-        candidates
-            .iter()
-            .find(|port| self.uf.find(port) == root)
-            .cloned()
+        let (port, _) = self.body_target(node, candidates);
+        port
+    }
+
+    fn body_target(
+        &mut self,
+        node: &str,
+        candidates: &BTreeSet<String>,
+    ) -> (Option<String>, &'static str) {
+        let node = node.to_ascii_lowercase();
+        if self.boundaries.contains(&node) {
+            return (None, "already-boundary");
+        }
+
+        let mut matched = None;
+        for candidate in candidates {
+            let port = candidate.to_ascii_lowercase();
+            if self.ports.contains(&port) && self.paths_from(&port).contains_key(&node) {
+                if matched.is_some() {
+                    return (None, "ambiguous-rail");
+                }
+                matched = Some(candidate.clone());
+            }
+        }
+        let status = if matched.is_some() {
+            "tied"
+        } else {
+            "no-local-rail"
+        };
+        (matched, status)
+    }
+
+    fn paths_from(&mut self, port: &str) -> &BTreeMap<String, f64> {
+        self.paths.entry(port.to_string()).or_insert_with(|| {
+            let mut best = BTreeMap::from([(port.to_string(), 0.0)]);
+            let mut queue = BinaryHeap::from([PathEntry(0.0, port.to_string())]);
+            while let Some(PathEntry(distance, node)) = queue.pop() {
+                if distance > best[&node] {
+                    continue;
+                }
+                for (next, resistance) in self.neighbors.get(&node).into_iter().flatten() {
+                    // Another boundary pin cannot be a shortcut to the body.
+                    if self.boundaries.contains(next) {
+                        continue;
+                    }
+                    let distance = distance + resistance;
+                    if distance <= self.max_resistance
+                        && best.get(next).is_none_or(|prior| distance < *prior)
+                    {
+                        best.insert(next.clone(), distance);
+                        queue.push(PathEntry(distance, next.clone()));
+                    }
+                }
+            }
+            best
+        })
+    }
+}
+
+struct PathEntry(f64, String);
+
+impl Eq for PathEntry {}
+
+impl PartialEq for PathEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Ord for PathEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .0
+            .total_cmp(&self.0)
+            .then_with(|| self.1.cmp(&other.1))
+    }
+}
+
+impl PartialOrd for PathEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
     }
 }
 
@@ -45,136 +196,78 @@ pub fn detect_body_connected_ports(subckt: &Subcircuit) -> BTreeSet<String> {
     ResistorShorts::new(subckt).body_connected_ports(subckt)
 }
 
-/// Ties every FET body terminal directly to the supply port its node is
-/// resistor-shorted to, discarding the tap-to-body well/substrate resistance.
-///
-/// This is an approximation, not an exact transform: it assumes bodies are tied
-/// to the rails by construction, which holds for digital standard cells but not
-/// for analog circuits that rely on body effect or substrate coupling.
-///
-/// The body node is usually the single largest protected population in an
-/// extracted cell — it is held only by the device connection, so re-pointing
-/// the terminal releases it for elimination.
+pub struct BodyTie {
+    pub device: String,
+    pub body: String,
+    pub rail: Option<String>,
+    pub status: &'static str,
+}
+
 pub fn short_fet_bodies_to_ports(
     subckt: &Subcircuit,
     shorts: &mut ResistorShorts,
     supply_ports: &BTreeSet<String>,
 ) -> Subcircuit {
+    short_fet_bodies_with_report(subckt, shorts, supply_ports).0
+}
+
+/// Approximate a standard-cell body tap by a direct tie only when its rail is
+/// uniquely reachable within the resistance budget.
+pub fn short_fet_bodies_with_report(
+    subckt: &Subcircuit,
+    shorts: &mut ResistorShorts,
+    supply_ports: &BTreeSet<String>,
+) -> (Subcircuit, Vec<BodyTie>) {
     let mut out = subckt.clone();
-    for elem in out.elements.iter_mut() {
-        let Some(body) = fet_body_node(elem) else {
+    let mut ties = Vec::new();
+    for elem in &mut out.elements {
+        let Some(body) = fet_body_node(elem, &shorts.extra_fet_models).map(str::to_string) else {
             continue;
         };
-        if supply_ports.contains(&body) {
-            continue;
+        let (rail, status) = shorts.body_target(&body, supply_ports);
+        if let Some(rail) = &rail {
+            retarget_body(elem, rail);
         }
-        let Some(rail) = shorts.port_shorted_to(&body, supply_ports) else {
-            continue;
-        };
-        retarget_body(elem, &rail);
+        ties.push(BodyTie {
+            device: elem.name.clone(),
+            body,
+            rail,
+            status,
+        });
     }
-    out
+    (out, ties)
 }
 
-/// Rewrites the body terminal in both the parsed nodes and the raw line, since
-/// non-R/C elements are written back out verbatim from `raw_line`.
 fn retarget_body(elem: &mut Element, rail: &str) {
-    const BODY: usize = 3;
-    if elem.nodes.len() <= BODY {
-        return;
-    }
-    elem.nodes[BODY] = rail.to_string();
-
     let mut tokens: Vec<&str> = elem.raw_line.split_whitespace().collect();
-    if tokens.len() <= BODY + 1 {
-        return;
+    if let Some(token) = tokens.get_mut(4) {
+        *token = rail;
+        elem.raw_line = tokens.join(" ");
+        elem.nodes[3] = rail.to_string();
     }
-    tokens[BODY + 1] = rail;
-    elem.raw_line = tokens.join(" ");
 }
 
-fn build_resistor_short_union(subckt: &Subcircuit) -> UnionFind {
-    let mut uf = UnionFind::default();
-
-    for port in &subckt.ports {
-        uf.add(port);
-    }
-
-    for elem in &subckt.elements {
-        for node in &elem.nodes {
-            uf.add(node);
-        }
-        if elem.element_type == "R" && elem.nodes.len() >= 2 && elem.value.is_some() {
-            uf.union(&elem.nodes[0], &elem.nodes[1]);
-        }
-    }
-
-    uf
-}
-
-fn fet_body_node(elem: &Element) -> Option<String> {
+fn fet_body_node<'a>(elem: &'a Element, extra_fet_models: &BTreeSet<String>) -> Option<&'a str> {
     match elem.element_type.as_str() {
-        "M" if elem.nodes.len() >= 4 => Some(elem.nodes[3].clone()),
-        "X" => x_fet_body_node(&elem.raw_line),
-        _ => None,
-    }
-}
-
-/// Body node of an `X` instance that looks like a FET wrapper: four nodes plus
-/// the subcircuit name, in drain/gate/source/body order. Anything else is a
-/// plain subcircuit instance with no body node to report.
-fn x_fet_body_node(raw_line: &str) -> Option<String> {
-    let tokens: Vec<&str> = raw_line.split_whitespace().collect();
-    let rest = tokens.get(1..)?;
-    let param_start = rest
-        .iter()
-        .position(|token| token.contains('='))
-        .unwrap_or(rest.len());
-    let non_param = &rest[..param_start];
-
-    (non_param.len() == 5).then(|| non_param[3].to_string())
-}
-
-#[derive(Default)]
-struct UnionFind {
-    parent: BTreeMap<String, String>,
-}
-
-impl UnionFind {
-    fn add(&mut self, value: &str) {
-        self.parent
-            .entry(value.to_string())
-            .or_insert_with(|| value.to_string());
-    }
-
-    /// Iterative so a long resistor-shorted chain cannot overflow the stack,
-    /// with the walked path compressed onto the root.
-    fn find(&mut self, value: &str) -> String {
-        self.add(value);
-
-        let mut root = value.to_string();
-        loop {
-            let parent = &self.parent[&root];
-            if *parent == root {
-                break;
+        "M" => elem.nodes.get(3).map(String::as_str),
+        "X" if elem.nodes.len() == 4 => {
+            let model = elem
+                .raw_line
+                .split_whitespace()
+                .nth(5)?
+                .to_ascii_lowercase();
+            if matches!(
+                model.as_str(),
+                "nmos" | "pmos" | "nfet" | "pfet" | "nch_mac" | "pch_mac"
+            ) || model.starts_with("sky130_fd_pr__nfet_")
+                || model.starts_with("sky130_fd_pr__pfet_")
+                || extra_fet_models.contains(&model)
+            {
+                Some(&elem.nodes[3])
+            } else {
+                None
             }
-            root = parent.clone();
         }
-
-        let mut current = value.to_string();
-        while current != root {
-            let parent = self.parent.insert(current, root.clone());
-            current = parent.expect("node was added before walking");
-        }
-
-        root
-    }
-
-    fn union(&mut self, left: &str, right: &str) {
-        let left_root = self.find(left);
-        let right_root = self.find(right);
-        if left_root != right_root {
-            self.parent.insert(right_root, left_root);
-        }
+        _ => None,
     }
 }

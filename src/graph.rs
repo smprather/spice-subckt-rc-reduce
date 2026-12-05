@@ -1,4 +1,4 @@
-use crate::parser::{Element, Subcircuit};
+use crate::parser::{Element, Subcircuit, passive_probe_names};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const DEFAULT_GROUND_NAMES: &[&str] = &["0", "GND", "gnd", "Gnd", "VSS", "vss", "Vss"];
@@ -57,6 +57,8 @@ pub struct RcGraph {
     pub elements: BTreeMap<String, RcElement>,
     pub adjacency: BTreeMap<String, BTreeSet<String>>,
     pub passthrough_elements: Vec<Element>,
+    sensed_passives: BTreeSet<String>,
+    used_names: BTreeSet<String>,
     name_counter: usize,
 }
 
@@ -65,11 +67,17 @@ impl RcGraph {
         Self {
             nodes: BTreeSet::new(),
             port_nodes: port_nodes.into_iter().collect(),
-            ground_names: ground_names.unwrap_or_else(default_ground_set),
+            ground_names: ground_names
+                .unwrap_or_else(default_ground_set)
+                .into_iter()
+                .map(|node| node.to_ascii_lowercase())
+                .collect(),
             ground_nodes: BTreeSet::new(),
             elements: BTreeMap::new(),
             adjacency: BTreeMap::new(),
             passthrough_elements: Vec::new(),
+            sensed_passives: BTreeSet::new(),
+            used_names: BTreeSet::new(),
             name_counter: 0,
         }
     }
@@ -77,13 +85,14 @@ impl RcGraph {
     pub fn ensure_node(&mut self, node: &str) {
         if self.nodes.insert(node.to_string()) {
             self.adjacency.insert(node.to_string(), BTreeSet::new());
-            if self.ground_names.contains(node) {
+            if self.ground_names.contains(&node.to_ascii_lowercase()) {
                 self.ground_nodes.insert(node.to_string());
             }
         }
     }
 
     pub fn add_element(&mut self, elem: RcElement) {
+        self.used_names.insert(elem.name.to_ascii_lowercase());
         self.ensure_node(&elem.node_a);
         self.ensure_node(&elem.node_b);
         self.adjacency
@@ -184,13 +193,13 @@ impl RcGraph {
     }
 
     pub fn new_name(&mut self, prefix: &str) -> String {
-        self.name_counter += 1;
-        let mut name = format!("{prefix}red_{:04}", self.name_counter);
-        while self.elements.contains_key(&name) {
+        loop {
             self.name_counter += 1;
-            name = format!("{prefix}red_{:04}", self.name_counter);
+            let name = format!("{prefix}red_{:04}", self.name_counter);
+            if self.used_names.insert(name.to_ascii_lowercase()) {
+                return name;
+            }
         }
-        name
     }
 
     /// Elements joining two nodes. Scans whichever endpoint has fewer incident
@@ -315,8 +324,21 @@ fn trim_float(mut value: String) -> String {
 }
 
 pub fn from_subcircuit(subckt: &Subcircuit, ground_names: Option<BTreeSet<String>>) -> RcGraph {
-    let mut graph = RcGraph::new(subckt.ports.clone(), ground_names);
-    for port in &subckt.ports {
+    let mut spellings = BTreeMap::new();
+    let ports: Vec<_> = subckt
+        .ports
+        .iter()
+        .map(|port| canonical_node(&mut spellings, port))
+        .collect();
+    let mut graph = RcGraph::new(ports.clone(), ground_names);
+    graph.sensed_passives = subckt
+        .elements
+        .iter()
+        .filter(|element| !element.is_text_only())
+        .flat_map(|element| passive_probe_names(&element.raw_line))
+        .map(|name| name.trim().to_ascii_lowercase())
+        .collect();
+    for port in &ports {
         graph.ensure_node(port);
     }
 
@@ -325,16 +347,20 @@ pub fn from_subcircuit(subckt: &Subcircuit, ground_names: Option<BTreeSet<String
         if elem.is_text_only() {
             continue;
         }
+        graph.used_names.insert(elem.name.to_ascii_lowercase());
 
         if matches!(elem.element_type.as_str(), "R" | "C")
             && let Some(value) = elem.value
+            && !graph
+                .sensed_passives
+                .contains(&elem.name.to_ascii_lowercase())
         {
             graph.add_element(RcElement {
                 name: elem.name.clone(),
                 etype: elem.element_type.clone(),
                 value,
-                node_a: elem.nodes[0].clone(),
-                node_b: elem.nodes[1].clone(),
+                node_a: canonical_node(&mut spellings, &elem.nodes[0]),
+                node_b: canonical_node(&mut spellings, &elem.nodes[1]),
                 model: elem.model.clone(),
                 params: elem.params.clone(),
             });
@@ -343,12 +369,20 @@ pub fn from_subcircuit(subckt: &Subcircuit, ground_names: Option<BTreeSet<String
 
         graph.passthrough_elements.push(elem.clone());
         for node in &elem.nodes {
-            graph.ensure_node(node);
-            graph.port_nodes.insert(node.clone());
+            let node = canonical_node(&mut spellings, node);
+            graph.ensure_node(&node);
+            graph.port_nodes.insert(node);
         }
     }
 
     graph
+}
+
+fn canonical_node<'a>(spellings: &mut BTreeMap<String, &'a str>, node: &'a str) -> String {
+    spellings
+        .entry(node.to_ascii_lowercase())
+        .or_insert(node)
+        .to_string()
 }
 
 /// Rebuilds a subcircuit, keeping the original line order so a reduced netlist
@@ -361,13 +395,26 @@ pub fn to_subcircuit(graph: &RcGraph, original: &Subcircuit) -> Subcircuit {
 
     for elem in &original.elements {
         let is_rc = matches!(elem.element_type.as_str(), "R" | "C") && elem.value.is_some();
-        if !is_rc {
+        if !is_rc
+            || graph
+                .sensed_passives
+                .contains(&elem.name.to_ascii_lowercase())
+        {
             elements.push(elem.clone());
             continue;
         }
         if let Some(reduced) = graph.elements.get(&elem.name) {
             emitted.insert(elem.name.as_str());
-            elements.push(to_element(reduced));
+            if elem.value == Some(reduced.value)
+                && elem.model == reduced.model
+                && elem.params == reduced.params
+                && elem.nodes[0].eq_ignore_ascii_case(&reduced.node_a)
+                && elem.nodes[1].eq_ignore_ascii_case(&reduced.node_b)
+            {
+                elements.push(elem.clone());
+            } else {
+                elements.push(to_element(reduced));
+            }
         }
     }
 

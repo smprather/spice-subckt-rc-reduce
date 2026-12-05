@@ -1,5 +1,5 @@
-use crate::graph::{RcElement, RcGraph, merge_params};
-use std::collections::BTreeSet;
+use crate::graph::{RcElement, RcGraph};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub fn reduce_merge(graph: &mut RcGraph, r_threshold: f64) {
     loop {
@@ -33,20 +33,12 @@ fn merge_parallel_resistors(graph: &mut RcGraph) -> bool {
                 .into_iter()
                 .filter(|elem| elem.etype == "R")
                 .collect();
-            if resistors.len() < 2 || resistors.iter().any(|elem| elem.value <= 0.0) {
+            if resistors.len() < 2 {
                 continue;
             }
-
-            let conductance: f64 = resistors.iter().map(|resistor| 1.0 / resistor.value).sum();
-            if conductance <= 0.0 || !conductance.is_finite() {
+            let Some((value, params)) = parallel_resistance(&resistors) else {
                 continue;
-            }
-
-            let weights: Vec<f64> = resistors
-                .iter()
-                .map(|resistor| 1.0 / resistor.value)
-                .collect();
-            let (model, params) = merge_params(&resistors, &weights);
+            };
             for resistor in &resistors {
                 graph.remove_element(&resistor.name);
             }
@@ -54,10 +46,10 @@ fn merge_parallel_resistors(graph: &mut RcGraph) -> bool {
             graph.add_element(RcElement {
                 name: new_name,
                 etype: "R".to_string(),
-                value: 1.0 / conductance,
+                value,
                 node_a: pair.0,
                 node_b: pair.1,
-                model,
+                model: String::new(),
                 params,
             });
             changed = true;
@@ -85,26 +77,19 @@ fn merge_parallel_capacitors(graph: &mut RcGraph) -> bool {
                 .into_iter()
                 .filter(|elem| elem.etype == "C")
                 .collect();
-            if caps.len() < 2 {
+            if caps.len() < 2 || caps.iter().any(|cap| !is_simple_capacitor(cap)) {
                 continue;
             }
 
             let new_value: f64 = caps.iter().map(|cap| cap.value).sum();
-            let weights: Vec<f64> = caps.iter().map(|cap| cap.value).collect();
-            let (model, params) = merge_params(&caps, &weights);
+            if !new_value.is_finite() {
+                continue;
+            }
             for cap in &caps {
                 graph.remove_element(&cap.name);
             }
             let new_name = graph.new_name("C");
-            graph.add_element(RcElement {
-                name: new_name,
-                etype: "C".to_string(),
-                value: new_value,
-                node_a: pair.0,
-                node_b: pair.1,
-                model,
-                params,
-            });
+            graph.add_element(RcElement::new(&new_name, "C", new_value, &pair.0, &pair.1));
             changed = true;
         }
     }
@@ -129,13 +114,21 @@ fn merge_series_resistors(graph: &mut RcGraph) -> bool {
         let r2 = &elems[1];
         let other1 = other_node(r1, &node);
         let other2 = other_node(r2, &node);
-        // Series adds values straight through, so a non-positive input would
-        // propagate into the merged element.
-        if other1 == other2 || r1.value <= 0.0 || r2.value <= 0.0 {
+        let (Some(value1), Some(value2)) = (linear_resistance(r1), linear_resistance(r2)) else {
+            continue;
+        };
+        let value = value1 + value2;
+        if other1 == node
+            || other2 == node
+            || other1 == other2
+            || value1 <= 0.0
+            || value2 <= 0.0
+            || !value.is_finite()
+        {
             continue;
         }
 
-        let (model, params) = merge_params(&elems, &[r1.value, r2.value]);
+        let params = temperature_params(&elems, &[value1, value2]);
         graph.remove_element(&r1.name);
         graph.remove_element(&r2.name);
         graph.nodes.remove(&node);
@@ -145,10 +138,10 @@ fn merge_series_resistors(graph: &mut RcGraph) -> bool {
         graph.add_element(RcElement {
             name: new_name,
             etype: "R".to_string(),
-            value: r1.value + r2.value,
+            value,
             node_a: other1,
             node_b: other2,
-            model,
+            model: String::new(),
             params,
         });
         changed = true;
@@ -174,26 +167,30 @@ fn merge_series_capacitors(graph: &mut RcGraph) -> bool {
         let c2 = &elems[1];
         let other1 = other_node(c1, &node);
         let other2 = other_node(c2, &node);
-        if other1 == other2 || c1.value <= 0.0 || c2.value <= 0.0 {
+        if other1 == node
+            || other2 == node
+            || other1 == other2
+            || !is_simple_capacitor(c1)
+            || !is_simple_capacitor(c2)
+            || c1.value == 0.0
+            || c2.value == 0.0
+        {
             continue;
         }
 
-        let (model, params) = merge_params(&elems, &[c1.value, c2.value]);
+        let small = c1.value.min(c2.value);
+        let large = c1.value.max(c2.value);
+        let value = small / (1.0 + small / large);
+        if value <= 0.0 {
+            continue;
+        }
         graph.remove_element(&c1.name);
         graph.remove_element(&c2.name);
         graph.nodes.remove(&node);
         graph.adjacency.remove(&node);
 
         let new_name = graph.new_name("C");
-        graph.add_element(RcElement {
-            name: new_name,
-            etype: "C".to_string(),
-            value: 1.0 / (1.0 / c1.value + 1.0 / c2.value),
-            node_a: other1,
-            node_b: other2,
-            model,
-            params,
-        });
+        graph.add_element(RcElement::new(&new_name, "C", value, &other1, &other2));
         changed = true;
     }
 
@@ -211,7 +208,10 @@ fn merge_small_resistors(graph: &mut RcGraph, r_threshold: f64) -> bool {
         let Some(elem) = graph.elements.get(&name).cloned() else {
             continue;
         };
-        if elem.etype != "R" || elem.value >= r_threshold {
+        if elem.etype != "R"
+            || elem.node_a == elem.node_b
+            || !linear_resistance(&elem).is_some_and(|value| value < r_threshold)
+        {
             continue;
         }
 
@@ -287,4 +287,118 @@ fn other_node(elem: &RcElement, node: &str) -> String {
     } else {
         elem.node_a.clone()
     }
+}
+
+pub(crate) fn is_simple_capacitor(element: &RcElement) -> bool {
+    element.model.is_empty()
+        && element.params.is_empty()
+        && element.value.is_finite()
+        && element.value >= 0.0
+}
+
+/// Nominal resistance, including SPICE's parallel instance multiplier.
+pub(crate) fn linear_resistance(element: &RcElement) -> Option<f64> {
+    if !element.model.is_empty() || !element.value.is_finite() || element.value < 0.0 {
+        return None;
+    }
+
+    let mut multiplier = 1.0;
+    let mut seen = 0;
+    for (key, value) in &element.params {
+        let value = value
+            .parse::<f64>()
+            .ok()
+            .filter(|value| value.is_finite())?;
+        let flag = if key.eq_ignore_ascii_case("m") && value > 0.0 {
+            multiplier = value;
+            1
+        } else if key.eq_ignore_ascii_case("tc1") {
+            2
+        } else if key.eq_ignore_ascii_case("tc2") {
+            4
+        } else {
+            return None;
+        };
+        if seen & flag != 0 {
+            return None;
+        }
+        seen |= flag;
+    }
+
+    let value = element.value / multiplier;
+    (value.is_finite() && (value > 0.0 || element.value == 0.0)).then_some(value)
+}
+
+pub(crate) fn parallel_resistance(
+    resistors: &[RcElement],
+) -> Option<(f64, BTreeMap<String, String>)> {
+    let conductances: Vec<f64> = resistors
+        .iter()
+        .map(|resistor| linear_resistance(resistor).map(f64::recip))
+        .collect::<Option<_>>()?;
+    let conductance: f64 = conductances.iter().sum();
+    if conductance <= 0.0 || !conductance.is_finite() {
+        return None;
+    }
+    let resistance = 1.0 / conductance;
+    if !resistance.is_finite() {
+        return None;
+    }
+    Some((resistance, temperature_params(resistors, &conductances)))
+}
+
+pub(crate) fn has_temperature_params(resistor: &RcElement) -> bool {
+    resistor
+        .params
+        .keys()
+        .any(|key| !key.eq_ignore_ascii_case("m"))
+}
+
+pub(crate) fn temperature_params(
+    resistors: &[RcElement],
+    weights: &[f64],
+) -> BTreeMap<String, String> {
+    if !resistors.iter().any(has_temperature_params) {
+        return BTreeMap::new();
+    }
+
+    let max_weight = weights.iter().copied().fold(0.0, f64::max);
+    let weights: Vec<f64> = weights.iter().map(|weight| weight / max_weight).collect();
+    let total_weight: f64 = weights.iter().sum();
+    let mut params = BTreeMap::new();
+    for key in ["TC1", "TC2"] {
+        let values: Vec<_> = resistors
+            .iter()
+            .map(|resistor| {
+                resistor.params.iter().find_map(|(parameter, value)| {
+                    if parameter.eq_ignore_ascii_case(key) {
+                        value.parse::<f64>().ok()
+                    } else {
+                        None
+                    }
+                })
+            })
+            .collect();
+        if values.iter().all(Option::is_none) {
+            continue;
+        }
+
+        let scale = values
+            .iter()
+            .flatten()
+            .map(|value| value.abs())
+            .fold(0.0, f64::max);
+        let coefficient = if scale == 0.0 {
+            0.0
+        } else {
+            let scaled_sum: f64 = values
+                .iter()
+                .zip(&weights)
+                .map(|(value, weight)| value.unwrap_or(0.0) / scale * weight)
+                .sum();
+            (scaled_sum / total_weight).clamp(-1.0, 1.0) * scale
+        };
+        params.insert(key.to_owned(), format!("{coefficient:e}"));
+    }
+    params
 }

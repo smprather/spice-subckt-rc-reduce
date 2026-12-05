@@ -132,3 +132,11 @@ fn formatted_values_round_trip() {
         assert!((back - value).abs() <= tol, "{value} -> {text} -> {back}");
     }
 }
+
+#[test]
+fn netlist_output_keeps_the_exact_computed_value() {
+    use rcreduce::value::format_netlist_value;
+    for value in [0.00123456789, 1.23456789, 47.123456e-15, 1e45] {
+        assert_eq!(parse_value(&format_netlist_value(value)).unwrap(), value);
+    }
+}

@@ -10,10 +10,10 @@ capacitors. Most of those internal nodes have time constants far below anything
 the simulation resolves. This tool removes them and folds their effect into the
 nodes that remain.
 
-- **Safe by construction** — ports, supply nets and every node touched by a
-  device are never eliminated.
-- **Faithful output** — comments survive, element order is preserved, model
-  names and temperature coefficients are carried onto merged devices.
+- **Three reduction modes** for accuracy-sensitive extraction, algebraic
+  simplification, and fast lumped standard-cell simulation.
+- **Preserved netlist structure** including ports, device instances, comments,
+  and library corner sections.
 - **Batch-capable** — many files per invocation, subcircuits reduced in
   parallel, byte-identical results regardless of thread count.
 - **No dependencies** — pure `std`, single static binary.
@@ -48,14 +48,18 @@ spice-subckt-rc-reduce cells/*.subckt --output-dir reduced/
 |---|---|---|
 | `-o, --output <FILE>` | Output file. Single input only. | — |
 | `--output-dir <DIR>` | Output directory, one file per input. Created if absent. | — |
-| `-a, --algorithm <NAME>` | `ticer` or `merge` | `ticer` |
+| `-a, --algorithm <NAME>` | `ticer`, `merge`, or `lump` | `ticer` |
 | `--tau <VALUE>` | TICER elimination threshold, seconds | `1e-14` |
 | `--max-fill <N>` | TICER max fill-in edges per elimination | `6` |
 | `--r-threshold <R>` | Merge: collapse resistors below this value | `0` (off) |
 | `--power-ports <LIST>` | `auto` or comma-separated port names | `auto` |
 | `--ground-ports <LIST>` | `auto` or comma-separated port names | `auto` |
 | `--subckt <NAME>` | Reduce only the named subcircuit | all |
-| `--short-body-to-rail` | Tie FET bodies to their supply port (digital cells) | off |
+| `--short-body-to-rail` | Tie recognized FET bodies to a unique local rail | off |
+| `--body-max-resistance <R>` | Maximum body-to-port path resistance in ohms | `2500` |
+| `--fet-models <LIST>` | Additional four-terminal FET wrapper names | empty |
+| `--approximate` | Allow approximate TICER capacitance redistribution | off |
+| `--explain` | Emit one JSON report per subcircuit to stdout | off |
 | `-j, --jobs <N>` | Subcircuits reduced in parallel | CPU count |
 | `-v, --verbose` | Print reduction statistics | off |
 
@@ -65,10 +69,13 @@ Exactly one of `-o` / `--output-dir` is required. Options accept both
 ### Examples
 
 ```
-# Aggressive reduction for functional simulation
-spice-subckt-rc-reduce block.subckt -o block_reduced.subckt --tau 1e-9 -v
+# Lump extracted standard-cell routing and keep coupling between nets
+spice-subckt-rc-reduce cell.pex_rc.spice -o cell_lumped.spice -a lump
 
-# Merge-only: R and C values preserved exactly
+# Inspect conservative TICER decisions in a JSON report
+spice-subckt-rc-reduce cell.pex_rc.spice -o cell_reduced.spice --explain
+
+# Algebraic series and parallel reduction
 spice-subckt-rc-reduce block.subckt -o block_reduced.subckt -a merge
 
 # Also short out sub-milliohm resistors
@@ -86,141 +93,65 @@ spice-subckt-rc-reduce lib/*.subckt --output-dir reduced/ --jobs 8
 
 ## How reduction works
 
-### Node protection
-
-A node is never eliminated if it is any of:
-
-1. **A subcircuit port**, from the `.SUBCKT` line.
-2. **A supply or ground net.** The conventional names `0`, `GND`, `VSS` and
-   their case variants are always protected, plus anything named by
-   `--power-ports` / `--ground-ports` or found by auto-detection.
-3. **Attached to a non-R/C element** — `X` instances, `M`, `Q`, `D`, `J`, `T`,
-   `S`, `W`, sources, and so on.
-
-Rule 3 is what keeps device terminals intact. For element types whose node
-count the parser does not know, every leading token that is not a `key=value`
-parameter is treated as a node. Over-protecting only costs some reduction;
-under-protecting would leave a device pointing at a net that no longer exists.
-
-### Supply auto-detection
-
-With `--power-ports auto` / `--ground-ports auto` (the default), the tool
-ignores capacitors, treats every resistor as a short, then marks any subcircuit
-port that lands in the same shorted group as a transistor body terminal.
-
-Raw `M` elements use drain/gate/source/body order. An `X` instance is read as a
-FET only when it has four nodes **plus** a subcircuit name — `X1 d g s b nch_mac
-W=1U` is a FET, `XU1 a b c INV W=1U` is an ordinary subcircuit instance.
-
-`-v` reports what was detected. If the heuristic misses, name the supplies
-explicitly.
-
 ### TICER (default)
 
-Eliminates internal nodes in increasing order of time constant,
-τ = R_eff × C_node, where R_eff is the parallel combination of the resistors at
-the node. Nodes below the threshold are removed by:
+TICER eliminates internal nodes in increasing order of local time constant
+`τ = C_node / Σg`. It keeps declared pins, global and named supply nets, and
+nodes referenced by active devices or understood voltage expressions. Net
+identity is case-insensitive.
 
-| degree | transform |
-|---|---|
-| 1 | dangling node dropped |
-| 2 | series combination |
-| 3 | Y-to-Δ |
-| ≥ 4 | star-to-mesh, subject to `--max-fill` |
+TICER forms the resistive Schur complement and projects capacitance through
+the eliminated node's DC voltage. This preserves the DC term and first
+frequency-dependent term of port admittance at nominal temperature. A node
+stays when the projection would require a negative capacitor or the
+replacement cannot be formed safely. Capacitors keep their original coupling
+endpoints, including distinct power and ground nets. `--max-fill` caps
+potential resistor replacements for stars of degree three or greater.
 
-`--max-fill` caps the new edges a single elimination may create, which is what
-stops a highly connected node from exploding the element count.
-
-Capacitance at the eliminated node is redistributed to its resistive neighbours
-in proportion to conductance. Charge held against ground stays against ground;
-charge coupled to another signal net **stays coupled to that same net**, so the
-far node keeps its total capacitance and crosstalk paths are not silently
-converted into grounded load.
+`--approximate` enables conductance-weighted redistribution without requiring
+the first admittance term to match. Use the port-response tool to choose a
+threshold for the frequency range and error budget of your simulation.
 
 ### Merge
 
-Applies five rules to a fixed point: parallel R, parallel C, series R, series C,
-and (with `--r-threshold`) collapsing small resistors by shorting their nodes
-together.
+Merge combines compatible series and parallel passives. Resistor multiplicity
+is included in the effective value. Modeled passives and unsupported instance
+parameters are kept. Simple numerical temperature coefficients are propagated
+where supported. `--r-threshold` optionally shorts small compatible resistors.
 
-Except for `--r-threshold`, merge preserves R and C values exactly — series and
-parallel combinations are algebraic identities, and a series merge only fires
-when the shared node has nothing else attached. It is the conservative choice
-when you want a smaller netlist with unchanged behaviour. (Blended temperature
-coefficients on a merged device are still an average, as they must be.)
+### Lump for LPE standard cells
 
-Both algorithms carry model names through, and weight temperature coefficients
-(`TC1`, `TC2`, …) onto the resistors they create: by resistance for series
-combinations, by conductance for parallel ones.
+`-a lump` shorts ordinary resistor-connected routing islands and retargets
+device terminals to their lumped nodes. This applies to signal, power, and
+ground routing. It emits one summed linear capacitor per pair of coupled
+islands, including supply-to-supply and supply-to-ground pairs. Caps whose
+plates become equipotential are recorded in comments. Modeled or symbolic
+capacitors retain their own instance semantics.
 
-## Choosing thresholds
+A resistor island connecting two independent boundary pins is a feedthrough.
+A passive feedthrough becomes a π model with one DC-equivalent resistor.
+When an active tap divides the feedthrough into two resistive legs, a T
+model keeps the tap and the resistance of each leg. Coupling to other
+islands is distributed around the equivalent with its total preserved.
+Capacitance internal to the feedthrough is projected and any reduction in
+its summed value is recorded in a comment. Islands with more independent pins,
+multiple active taps, or behavior that requires the original topology stay
+intact. Ideal voltage-source terminals are kept distinct. Lump mode
+is intended for fast functional simulation where internal wire delay and
+supply droop can be approximated by ideal connections.
 
-`--tau` is the main knob. Set it well below the fastest transition you need to
-resolve; parasitics faster than that contribute nothing the simulation can see.
-The `1e-14` default is about 0.1–0.3% of a transition at 5nm-class nodes, and
-three orders below a 130nm-class transition — conservative either way.
+### Body shorting for standard cells
 
-The default was chosen against measurements, not scaled by intuition. On the
-sky130 HD standard-cell library (437 extracted cells, 67,829 nodes total):
+`--short-body-to-rail` retargets a recognized MOS body to its unique declared
+rail when a local resistor path meets `--body-max-resistance`. Paths stop at
+other pins. Bodies already on a boundary, with ambiguous rail paths, or
+outside the resistance limit are kept. Supply auto-detection uses the same
+bounded paths. Use `--power-ports` and `--ground-ports` to give explicit names.
 
-| `--tau` | nodes after | elements after |
-|---|---|---|
-| `1e-12` | 45,616 | 106,925 |
-| **`1e-14`** | **46,555** | **106,463** |
-| `1e-15` | 50,958 | 105,880 |
-
-`1e-15` leaves 5,342 more nodes standing — an 11% regression — because the
-median free-node τ in these cells is 2.4e-16 and the distribution runs out to
-1.2e-14. `1e-14` sits just past the knee: it costs 2% against `1e-12` while
-being 100× safer for faster technologies.
-
-### When a cell will not reduce further
-
-It is almost never τ. On a real extracted cell, every unprotected node already
-sits below the threshold — the limits are node protection and `--max-fill`.
-For `lpflow_isobufsrckapwr_16` (484 nodes), 240 are protected outright: 232
-device terminals plus 8 ports. That is the floor, and raising `--tau` from
-`1e-14` to `1e-11` eliminates not one additional node.
-
-`--max-fill` is what binds after that, and it trades node count against element
-count, because a star-to-mesh on a degree-N node creates N(N-1)/2 edges:
-
-| `--max-fill` | nodes | elements |
-|---|---|---|
-| 6 (default) | 324 | 751 |
-| 20 | 296 | 790 |
-| 100 | 262 | 1213 |
-| 1000 | 240 (floor) | 2274 |
-
-Reaching the floor nearly triples the element count. For a direct solver the
-matrix loses 26% of its dimension but gets roughly three times denser — usually
-a bad trade. The default of 6 is a reasonable operating point; 20 is a modest
-stretch.
-
-## Body shorting for standard cells
-
-`--short-body-to-rail` re-points every FET body terminal at the supply port its
-node is resistor-shorted to, discarding the tap-to-body well/substrate
-resistance.
-
-Body nodes are typically the largest protected population in an extracted cell
-— held solely by the device connection — so releasing them is the highest-value
-lever available. Across the sky130 HD library it beats the previous default on
-both axes at once:
-
-| | nodes | elements |
-|---|---|---|
-| `--tau 1e-12` (old default) | 45,616 | 106,925 |
-| `--tau 1e-14 --short-body-to-rail` | **45,029** | **103,409** |
-
-This is an approximation, not an exact transform: it assumes bodies are tied to
-the rails by construction. That holds for digital standard cells. Do not use it
-on circuits that depend on body effect or substrate coupling — bandgaps, ADCs
-and DACs, SerDes, anything with deliberately biased wells. Hence opt-in.
-
-Bodies are only ever tied to ports the subcircuit actually declares, so the
-rewrite cannot invent a connection to a net the cell does not have. A body with
-no supply port of its own is left alone.
+Raw MOS devices and recognized four-terminal wrappers, including sky130
+MOS wrappers, are eligible. Use `--fet-models model1,model2` for additional
+wrappers with drain, gate, source, and body order. Enable body shorting for
+standard cells whose body tap resistance can be discarded.
 
 ## Input handling
 
@@ -265,62 +196,66 @@ REWRITTEN` banner naming each element and its original value. They are extractio
 worth chasing, not something to let pass quietly. Three cells in the sky130 HD
 library trip it, all with negative capacitors.
 
-A node whose resistance is zero or negative is also never eliminated *through*
-— doing so yields an infinite replacement — so such a network passes through
-structurally unchanged.
+TICER retains nodes attached to non-positive resistances. Explicit shorting
+modes apply their documented connectivity rules.
 
-## What is conserved
+## Validate a reduction
 
-**Switched charge at every port is preserved.** That is the quantity that sets
-dynamic power (`P = alpha*C*V^2*f`), so cell characterisation power results are
-not affected by reduction.
+The validation scripts run ngspice on the extracted passive network. They
+reduce the full input before removing active devices from the measurement
+decks so terminal protection and body retargeting are exercised. They accept
+flat RC extractions with direct MOS devices or recognized wrappers. Flatten
+hierarchy and select the library corner before measurement.
 
-Measured on the sky130 HD library by ramping each port to VDD in turn with the
-others held at 0 and integrating the driver current, original versus reduced:
-
-| | measurements | worst error |
-|---|---|---|
-| `--tau 1e-14` | 191 ports / 25 cells | **2.7e-04** |
-| `--tau 1e-14 --short-body-to-rail` | 191 ports / 25 cells | **2.7e-04** |
-
-That residual is transient-integration tolerance, not a modelling difference.
-Body shorting adds none of its own.
-
-Re-run it on your own cells with:
-
-```
+```bash
+# Check settled switched charge with DC conduction subtracted.
 validation/charge-conservation.py --binary target/release/spice-subckt-rc-reduce \
-    cells/*.pex_rc.spice
+    --flag=--short-body-to-rail cells/*.pex_rc.spice
+
+# Select the smallest passing TICER candidate over a 100 kHz to 10 GHz band.
+validation/port-response.py --binary target/release/spice-subckt-rc-reduce \
+    --start-hz 1e5 --stop-hz 1e10 --tolerance 0.01 --flag=--approximate \
+    --tau-candidates 0,1e-15,1e-14,1e-13 --output-dir reduced/ cells/*.pex_rc.spice
+
+# Score the lumped approximation over the same band.
+validation/port-response.py --binary target/release/spice-subckt-rc-reduce \
+    --start-hz 1e5 --stop-hz 1e10 --flag=--algorithm=lump cell.pex_rc.spice
+
+# Benchmark a passive multiport model on a synthetic coupled RC mesh.
+validation/passive-macromodel.py --binary target/release/spice-subckt-rc-reduce
 ```
 
-### Why total lumped capacitance is the wrong metric
+The port-response tool measures DC and the complex AC admittance matrix,
+including off-diagonal coupling and the frequency-dependent response after
+subtracting DC conductance. It reports the worst port pair and frequency.
+`--device-terminals` can additionally inspect unchanged drain, gate, and
+source taps. The passive macromodel is a benchmark of a PRIMA-style
+projection and reports model size, response error and ngspice run time.
 
-Summing capacitor values before and after can show a drop — up to 5% on one
-sky130 cell. That is not lost charge. Reduction merges nodes, and capacitance
-between two nodes that end up equipotential stores no charge and draws no
-switching current. TICER weights each redistributed share by conductance, so
-the part of a node's capacitance that "belongs to" a neighbour it is already
-tied to correctly contributes nothing.
+### Checked-in sky130 example
 
-Forcing the lumped total to be conserved would make power results *worse*, not
-better: it would re-add capacitance that is never actually switched, biasing
-dynamic power high.
+The extraction contains 946 RC elements. Against the 0.1% relative port
+budget with a 1 pS absolute floor:
+
+| Mode | RC elements | Measured comparison |
+|---|---:|---|
+| TICER with body shorting | 942 | External pins and D/G/S taps pass through 1 GHz |
+| Approximate TICER, `τ = 1e-14` | 751 | External pins pass through 10 GHz. The D/G/S comparison fails. |
+| Lump | 29 | External pins pass through 400 MHz and fail through 1 GHz. All 532 resistors are eliminated. |
+
+These measurements isolate extracted RC. An external-pin comparison alone
+can miss changes at transistor taps.
 
 ## Output guarantees
 
-- **Comments and blank lines inside a `.SUBCKT` are preserved.**
-- **Element order is preserved.** Surviving elements stay where they were;
-  newly created ones are appended. A reduced netlist diffs cleanly against its
-  source.
+- **Comments, blank lines, and library corner sections retain their order.**
+  Surviving elements stay in place and synthesized elements are appended.
 - **The milli suffix is never written.** `M` means milli in SPICE but reads as
   mega to most engineers and to some simulators, and since the language is
   case-insensitive, `m` cannot disambiguate it. Values from `0.001` to `999.9`
   are written as plain decimals — `0.6`, never `600M`. `M` is still accepted on
   input.
-- **No degenerate elements.** Capacitance that would land on ground itself, or
-  put both plates on one net, is dropped rather than emitted as a self-loop.
-- **Output re-reads identically.** Reduced files round-trip through the tool
-  without value drift.
+- **Written numeric passives round-trip** at the precision used by the reducer.
 
 ## Diagnostics and exit status
 
@@ -331,7 +266,13 @@ discarded).
 
 In a batch, a file that fails is reported and skipped; the remaining files are
 still processed. Exit status is `0` on success, `1` if any file failed, `2` for
-a command-line error. `--output-dir` refuses to overwrite an input file.
+a command-line error. Output paths are checked against all input files and
+colliding destinations are rejected. The reducer atomically replaces regular
+files and preserves their permissions.
+
+`--explain` writes JSON Lines with before/after counts, detected rails, retained
+nodes and their reasons, and body-tie outcomes. Batch records follow input
+order.
 
 ## Performance
 
@@ -367,6 +308,7 @@ Source layout:
 | `src/value.rs` | SPICE engineering-notation parse and format |
 | `src/graph.rs` | RC network graph |
 | `src/ticer.rs` | TICER elimination |
+| `src/lump.rs` | LPE island contraction and feedthrough π and T models |
 | `src/merge.rs` | Merge-rule reduction |
 | `src/ports.rs` | Supply/ground detection via resistor shorts |
 
