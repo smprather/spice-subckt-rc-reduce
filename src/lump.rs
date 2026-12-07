@@ -700,23 +700,21 @@ struct Feedthrough {
     placements: Vec<Placement>,
 }
 
-/// Eliminates interior conductance rows in increasing degree order. The
-/// recorded eliminated rows recover each interior node's harmonic weights.
-fn feedthrough(
-    island: &Island<'_>,
-    left: usize,
-    right: usize,
-    tap: Option<usize>,
-) -> Option<Feedthrough> {
-    let retained = [left, right, tap.unwrap_or(right)];
-    let retained_count = if tap.is_some() { 3 } else { 2 };
-    let local = retained.map(|node| {
-        island
-            .nodes
-            .binary_search(&node)
-            .expect("node in its own island")
-    });
+struct Elimination {
+    conductance: Vec<Vec<f64>>,
+    weights: Vec<Vec<f64>>,
+}
+
+/// Eliminates every node except `endpoints` in increasing degree order. The
+/// dense terminal conductances and the recorded eliminated rows recover each
+/// node's harmonic weights over the endpoints.
+fn eliminate(island: &Island<'_>, endpoints: &[usize]) -> Option<Elimination> {
+    let local: Vec<usize> = endpoints
+        .iter()
+        .map(|&node| island.nodes.binary_search(&node).ok())
+        .collect::<Option<_>>()?;
     let count = island.nodes.len();
+    let retained_count = local.len();
     let mut adjacency = vec![BTreeMap::<usize, f64>::new(); count];
     for &(a, b, elem) in &island.resistors {
         if a == b {
@@ -736,7 +734,7 @@ fn feedthrough(
         .filter(|node| !local.contains(node))
         .map(|node| Reverse((adjacency[node].len(), node)))
         .collect();
-    let mut eliminated = Vec::with_capacity(count - retained_count);
+    let mut eliminated = Vec::with_capacity(count.saturating_sub(retained_count));
     while let Some(Reverse((degree, node))) = queue.pop() {
         if degree == 0 || adjacency[node].len() != degree {
             continue;
@@ -763,8 +761,50 @@ fn feedthrough(
         return None;
     }
 
+    let mut conductance = vec![vec![0.0; retained_count]; retained_count];
+    for (row, &node) in local.iter().enumerate() {
+        for (&neighbor, &value) in &adjacency[node] {
+            let column = local.iter().position(|&candidate| candidate == neighbor)?;
+            conductance[row][column] = value;
+        }
+    }
+    for (row, values) in conductance.iter_mut().enumerate() {
+        let off_diagonal: f64 = values.iter().sum();
+        values[row] = -off_diagonal;
+    }
+
+    let mut weights = vec![vec![0.0; retained_count]; count];
+    for (coordinate, &node) in local.iter().enumerate() {
+        weights[node][coordinate] = 1.0;
+    }
+    for (node, total, neighbors) in eliminated.into_iter().rev() {
+        let mut row = vec![0.0; retained_count];
+        for (neighbor, conductance) in neighbors {
+            for (weight, &contribution) in row.iter_mut().zip(&weights[neighbor]) {
+                *weight += contribution * (conductance / total);
+            }
+        }
+        let sum: f64 = row.iter().sum();
+        weights[node] = row.into_iter().map(|weight| weight / sum).collect();
+    }
+    Some(Elimination {
+        conductance,
+        weights,
+    })
+}
+
+fn feedthrough(
+    island: &Island<'_>,
+    left: usize,
+    right: usize,
+    tap: Option<usize>,
+) -> Option<Feedthrough> {
+    let retained = [left, right, tap.unwrap_or(right)];
+    let endpoints = &retained[..if tap.is_some() { 3 } else { 2 }];
+    let elimination = eliminate(island, endpoints)?;
+
     let pairs: &[(usize, usize)] = if tap.is_some() {
-        if adjacency[local[0]].get(&local[1]).is_some_and(|&g| g > 0.0) {
+        if elimination.conductance[0][1] > 0.0 {
             return None;
         }
         &[(0, 2), (1, 2)]
@@ -773,30 +813,17 @@ fn feedthrough(
     };
     let mut resistors = Vec::new();
     for &(a, b) in pairs {
-        let resistance = adjacency[local[a]].get(&local[b])?.recip();
+        let resistance = elimination.conductance[a][b].recip();
         if !resistance.is_finite() || resistance <= 0.0 {
             return None;
         }
         resistors.push((retained[a], retained[b], resistance));
     }
 
-    let mut weights = vec![[0.0; 3]; count];
-    for (coordinate, &node) in local[..retained_count].iter().enumerate() {
-        weights[node][coordinate] = 1.0;
-    }
-    for (node, total, neighbors) in eliminated.into_iter().rev() {
-        let mut row = [0.0; 3];
-        for (neighbor, conductance) in neighbors {
-            for (weight, &contribution) in row.iter_mut().zip(&weights[neighbor]) {
-                *weight += contribution * (conductance / total);
-            }
-        }
-        let sum: f64 = row.iter().sum();
-        weights[node] = row.map(|weight| weight / sum);
-    }
-    let placements = weights
+    let placements = elimination
+        .weights
         .into_iter()
-        .map(|row| Placement::split(&retained, &row))
+        .map(|row| Placement::split(endpoints, &row))
         .collect();
     Some(Feedthrough {
         resistors,
