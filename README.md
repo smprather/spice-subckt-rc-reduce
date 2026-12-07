@@ -128,24 +128,32 @@ afterward.
 
 ### Lump for LPE standard cells
 
-`-a lump` shorts ordinary resistor-connected routing islands and retargets
-device terminals to their lumped nodes. This applies to signal, power, and
-ground routing. It emits one summed linear capacitor per pair of coupled
-islands, including supply-to-supply and supply-to-ground pairs. Caps whose
-plates become equipotential are recorded in comments. Modeled or symbolic
-capacitors retain their own instance semantics.
+`-a lump` replaces resistor-connected routing islands with compact models.
+An endpoint is any intrinsic terminal of a non-RC element: a subcircuit pin,
+a transistor or diode terminal, a voltage source, or the node of a held
+capacitor. This applies to signal, power, and ground routing. It emits one
+summed linear capacitor per pair of coupled terminals, including
+supply-to-supply and supply-to-ground pairs. Caps whose plates become
+equipotential are recorded in comments. Modeled or symbolic capacitors
+retain their own instance semantics.
 
-A resistor island connecting two independent boundary pins is a feedthrough.
-A passive feedthrough becomes a π model with one DC-equivalent resistor.
-When an active tap divides the feedthrough into two resistive legs, a T
-model keeps the tap and the resistance of each leg. Coupling to other
-islands is distributed around the equivalent with its total preserved.
-Capacitance internal to the feedthrough is projected and any reduction in
-its summed value is recorded in a comment. Islands with more independent pins,
-multiple active taps, or behavior that requires the original topology stay
-intact. Ideal voltage-source terminals are kept distinct. Lump mode
-is intended for fast functional simulation where internal wire delay and
-supply droop can be approximated by ideal connections.
+An island touching one endpoint contracts to it. An island touching two
+becomes a feedthrough: a π model with one DC-equivalent resistor when the
+interior is passive, or a T model when a single interior tap must stay. An
+island touching three or more becomes a star: one center node with one spoke
+to every endpoint, fitted so that each pair's spoke sum best matches the
+island's exact effective resistance. The fit is exact for three endpoints
+and a relative least-squares approximation above that. Each star reports its
+endpoint count, worst resistance error, and unmatched capacitance in a
+comment and under `-v`.
+
+Capacitance is projected through each terminal's DC voltage weights and any
+reduction in its summed value is recorded in a comment. Islands whose
+resistance has no readable value, that span a voltage source, or that
+reference an interior node stay intact. Ideal voltage-source terminals are
+kept distinct. Lump mode is intended for fast functional simulation where
+internal wire delay and supply droop can be approximated by a compact
+resistive network.
 
 ### Body shorting for standard cells
 
