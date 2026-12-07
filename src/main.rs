@@ -1,7 +1,7 @@
 mod explain;
 
 use rcreduce::graph::{default_ground_set, from_subcircuit, to_subcircuit};
-use rcreduce::lump::{LumpedGroup, reduce_lump_with_report};
+use rcreduce::lump::{LumpedGroup, StarSummary, reduce_lump_with_report};
 use rcreduce::merge::reduce_merge;
 use rcreduce::parser::{Element, SpiceFile, Subcircuit, parse_file, write_to};
 use rcreduce::ports::{
@@ -252,6 +252,12 @@ fn run_one(input: &str, output: &Path, args: &Args) -> Result<(), String> {
                     group.members.join(", ")
                 );
             }
+            for star in &reduction.stars {
+                println!(
+                    "  Star: {} endpoints at {}, worst resistance error {:.3e}",
+                    star.endpoints, star.node, star.residual
+                );
+            }
         }
     }
     let reports = args.explain.then(|| {
@@ -324,6 +330,7 @@ struct Reduction {
     retained: BTreeMap<String, &'static str>,
     body_ties: Vec<BodyTie>,
     merged_groups: Vec<LumpedGroup>,
+    stars: Vec<StarSummary>,
 }
 
 /// Reduces every selected subcircuit, in parallel when there is more than one.
@@ -448,14 +455,15 @@ fn reduce_one(
     supplies.extend(globals.iter().cloned());
 
     let subckt = shorted.as_ref().unwrap_or(original);
-    let (transformed, merged_groups) = if args.algorithm == "lump" || args.short_device_resistors {
-        let threshold = args.short_device_resistors.then_some(args.r_threshold);
-        let shorted = reduce_lump_with_report(subckt, &supplies, threshold, report)
-            .map_err(|error| format!("{}: {error}", subckt.name))?;
-        (Some(shorted.subcircuit), shorted.groups)
-    } else {
-        (None, Vec::new())
-    };
+    let (transformed, merged_groups, stars) =
+        if args.algorithm == "lump" || args.short_device_resistors {
+            let threshold = args.short_device_resistors.then_some(args.r_threshold);
+            let shorted = reduce_lump_with_report(subckt, &supplies, threshold, report)
+                .map_err(|error| format!("{}: {error}", subckt.name))?;
+            (Some(shorted.subcircuit), shorted.groups, shorted.stars)
+        } else {
+            (None, Vec::new(), Vec::new())
+        };
     if !report
         && args.algorithm == "lump"
         && let Some(lumped) = transformed
@@ -549,6 +557,7 @@ fn reduce_one(
         retained,
         body_ties,
         merged_groups,
+        stars,
     })
 }
 

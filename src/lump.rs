@@ -1,12 +1,16 @@
 use crate::graph::RcElement;
 use crate::merge::linear_resistance;
 use crate::parser::{
-    Element, Subcircuit, instance_pin_count, passive_probe_names, probe_arguments,
-    text_only_element,
+    Element, Subcircuit, element_node_count, instance_pin_count, passive_probe_names,
+    probe_arguments, text_only_element,
 };
+use crate::star::{effective_resistances, fit_spokes};
 use crate::value::{format_netlist_value, parse_value};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+
+/// A fitted spoke below this is a short; keep it positive for the simulator.
+const MIN_SPOKE: f64 = 1e-6;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct LumpedGroup {
@@ -18,6 +22,15 @@ pub struct LumpedGroup {
 pub struct LumpReduction {
     pub subcircuit: Subcircuit,
     pub groups: Vec<LumpedGroup>,
+    pub stars: Vec<StarSummary>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct StarSummary {
+    pub node: String,
+    pub endpoints: usize,
+    pub residual: f64,
+    pub unmatched: f64,
 }
 
 /// Collapses resistor-connected LPE nodes. Islands with two external terminals
@@ -96,7 +109,7 @@ pub fn reduce_lump_with_report(
             .filter(|_| !probed.contains_key(&element.name.to_ascii_lowercase()))
     };
 
-    let roots: Vec<_> = (0..nodes.names.len())
+    let mut roots: Vec<_> = (0..nodes.names.len())
         .map(|index| nodes.root(index))
         .collect();
     let mut islands: BTreeMap<usize, Island<'_>> = BTreeMap::new();
@@ -124,6 +137,10 @@ pub fn reduce_lump_with_report(
         let count = device_terminal_count(elem);
         active.extend(elem.nodes[..count].iter().map(|node| nodes.id(node)));
         observed.extend(elem.nodes[count..].iter().map(|node| nodes.id(node)));
+        if threshold.is_none() {
+            let terminals = terminal_count(elem);
+            boundary.extend(elem.nodes[..terminals].iter().map(|node| nodes.id(node)));
+        }
         if elem
             .raw_line
             .split_whitespace()
@@ -147,6 +164,15 @@ pub fn reduce_lump_with_report(
     let mut retained = BTreeSet::new();
     let mut diagnostics = Vec::new();
     let mut feedthroughs = Vec::new();
+    let mut star_resistors = Vec::new();
+    let mut star_roots = BTreeMap::new();
+    let mut stars = Vec::new();
+    let mut node_names: BTreeSet<String> = nodes
+        .names
+        .iter()
+        .map(|name| name.to_ascii_lowercase())
+        .collect();
+    let mut center_counter = 0;
     for (root, island) in &islands {
         if island.resistors.is_empty() {
             continue;
@@ -200,7 +226,38 @@ pub fn reduce_lump_with_report(
                         "resistance cannot be represented by a numeric pi or T model"
                     }
                 }
-                _ => "more than two external terminals",
+                _ => {
+                    if island
+                        .nodes
+                        .iter()
+                        .any(|node| !boundary.contains(node) && observed.contains(node))
+                    {
+                        "interior node referenced by a retained device or directive"
+                    } else if let Some(model) = star_model(
+                        island,
+                        &external,
+                        &mut nodes,
+                        &mut node_names,
+                        &mut center_counter,
+                    ) {
+                        for (&node, row) in island.nodes.iter().zip(&model.weights) {
+                            placements[node] = Placement::split(&external, row);
+                        }
+                        placements.push(Placement::Fixed(model.center));
+                        roots.push(model.center);
+                        star_resistors.extend(model.resistors);
+                        star_roots.insert(*root, stars.len());
+                        stars.push(StarSummary {
+                            node: nodes.names[external[0]].clone(),
+                            endpoints: external.len(),
+                            residual: model.residual,
+                            unmatched: 0.0,
+                        });
+                        continue;
+                    } else {
+                        "star model needs finite positive island resistances"
+                    }
+                }
             }
         };
         retained.insert(*root);
@@ -264,15 +321,21 @@ pub fn reduce_lump_with_report(
                 add_capacitance(&mut capacitances, &placements, &roots, left, right, value);
             let remainder = (value - conserved).max(0.0);
             if remainder > value * f64::EPSILON * 4.0 {
-                let (amount, count) = if placements[left].fixed_node().is_some()
-                    && placements[right].fixed_node().is_some()
+                if roots[left] == roots[right]
+                    && let Some(&index) = star_roots.get(&roots[left])
                 {
-                    &mut bypassed
+                    stars[index].unmatched += remainder;
                 } else {
-                    &mut projection_remainder
-                };
-                *amount += remainder;
-                *count += 1;
+                    let (amount, count) = if placements[left].fixed_node().is_some()
+                        && placements[right].fixed_node().is_some()
+                    {
+                        &mut bypassed
+                    } else {
+                        &mut projection_remainder
+                    };
+                    *amount += remainder;
+                    *count += 1;
+                }
             }
         } else {
             out.elements
@@ -308,6 +371,16 @@ pub fn reduce_lump_with_report(
             &mut counter,
         ));
     }
+    for (center, endpoint, resistance) in star_resistors {
+        out.elements.push(passive(
+            'R',
+            [center, endpoint],
+            resistance,
+            &nodes,
+            &mut names,
+            &mut counter,
+        ));
+    }
     for ((left, right), value) in capacitances {
         if !value.is_finite() {
             return Err(format!(
@@ -335,15 +408,27 @@ pub fn reduce_lump_with_report(
             )));
         }
     }
+    for star in &stars {
+        diagnostics.push(text_only_element(&format!(
+            "* lump star: {} endpoints at {}, worst resistance error {:.3e}, \
+             unmatched capacitance {} F",
+            star.endpoints,
+            star.node,
+            star.residual,
+            format_netlist_value(star.unmatched)
+        )));
+    }
     out.elements.extend(diagnostics);
     let groups = if report {
         contracted_groups(&nodes, &placements)
     } else {
         Vec::new()
     };
+    let stars = if report { stars } else { Vec::new() };
     Ok(LumpReduction {
         subcircuit: out,
         groups,
+        stars,
     })
 }
 
@@ -582,6 +667,15 @@ fn is_voltage_source(elem: &Element) -> bool {
     }
 }
 
+fn terminal_count(elem: &Element) -> usize {
+    let count = if elem.element_type == "X" {
+        instance_pin_count(&elem.raw_line)
+    } else {
+        element_node_count(&elem.element_type).unwrap_or(elem.nodes.len())
+    };
+    count.min(elem.nodes.len())
+}
+
 fn device_terminal_count(elem: &Element) -> usize {
     if probe_arguments(&elem.raw_line, b'v').next().is_some() {
         return 0;
@@ -765,7 +859,7 @@ fn eliminate(island: &Island<'_>, endpoints: &[usize]) -> Option<Elimination> {
     for (row, &node) in local.iter().enumerate() {
         for (&neighbor, &value) in &adjacency[node] {
             let column = local.iter().position(|&candidate| candidate == neighbor)?;
-            conductance[row][column] = value;
+            conductance[row][column] = -value;
         }
     }
     for (row, values) in conductance.iter_mut().enumerate() {
@@ -793,6 +887,41 @@ fn eliminate(island: &Island<'_>, endpoints: &[usize]) -> Option<Elimination> {
     })
 }
 
+struct StarModel {
+    center: usize,
+    resistors: Vec<(usize, usize, f64)>,
+    weights: Vec<Vec<f64>>,
+    residual: f64,
+}
+
+/// Fits a star to an island with three or more endpoints. Adds the centre node
+/// to `nodes` and reserves its generated name against every node name.
+fn star_model(
+    island: &Island<'_>,
+    endpoints: &[usize],
+    nodes: &mut Nodes,
+    node_names: &mut BTreeSet<String>,
+    counter: &mut usize,
+) -> Option<StarModel> {
+    let elimination = eliminate(island, endpoints)?;
+    let effective = effective_resistances(&elimination.conductance)?;
+    let (spokes, residual) = fit_spokes(&effective);
+    let center_name = new_name('N', node_names, counter);
+    nodes.add(&center_name);
+    let center = nodes.id(&center_name);
+    let resistors = endpoints
+        .iter()
+        .zip(spokes)
+        .map(|(&endpoint, resistance)| (center, endpoint, resistance.max(MIN_SPOKE)))
+        .collect();
+    Some(StarModel {
+        center,
+        resistors,
+        weights: elimination.weights,
+        residual,
+    })
+}
+
 fn feedthrough(
     island: &Island<'_>,
     left: usize,
@@ -804,7 +933,7 @@ fn feedthrough(
     let elimination = eliminate(island, endpoints)?;
 
     let pairs: &[(usize, usize)] = if tap.is_some() {
-        if elimination.conductance[0][1] > 0.0 {
+        if elimination.conductance[0][1] < 0.0 {
             return None;
         }
         &[(0, 2), (1, 2)]
@@ -813,7 +942,7 @@ fn feedthrough(
     };
     let mut resistors = Vec::new();
     for &(a, b) in pairs {
-        let resistance = elimination.conductance[a][b].recip();
+        let resistance = (-elimination.conductance[a][b]).recip();
         if !resistance.is_finite() || resistance <= 0.0 {
             return None;
         }

@@ -713,7 +713,7 @@ fn cli_explains_retained_nodes_and_body_ties() {
 }
 
 #[test]
-fn lump_mode_contracts_cell_taps_without_losing_power_coupling() {
+fn lump_mode_keeps_device_taps_as_resistors_without_losing_power_coupling() {
     let output = reduce_text(
         "lump-lpe",
         ".subckt cell A Y VPWR VGND\n\
@@ -727,19 +727,36 @@ fn lump_mode_contracts_cell_taps_without_losing_power_coupling() {
     fs::write(&path, &output).unwrap();
     let file = parse_file(path).unwrap();
     let elements = &file.subcircuits[0].elements;
-    assert!(
-        elements.iter().all(|element| element.element_type != "R"),
-        "{output}"
-    );
+    let resistors: Vec<_> = elements
+        .iter()
+        .filter(|element| element.element_type == "R")
+        .collect();
+    assert_eq!(resistors.len(), 4, "{output}");
+    for (left, right, expected) in [
+        ("A", "a1", 3.0),
+        ("Y", "y1", 5.0),
+        ("VPWR", "p1", 7.0),
+        ("VGND", "g1", 9.0),
+    ] {
+        let found = resistors
+            .iter()
+            .find(|resistor| {
+                resistor.nodes.iter().any(|node| node == left)
+                    && resistor.nodes.iter().any(|node| node == right)
+            })
+            .unwrap_or_else(|| panic!("{output}"));
+        assert!((found.value.unwrap() - expected).abs() < 1e-9, "{output}");
+    }
     let caps: Vec<_> = elements
         .iter()
         .filter(|element| element.element_type == "C")
         .collect();
-    assert_eq!(caps.len(), 3, "{output}");
+    assert_eq!(caps.len(), 4, "{output}");
     for (left, right, expected) in [
-        ("A", "VPWR", 3e-15),
-        ("VPWR", "VGND", 4e-15),
-        ("VPWR", "0", 5e-15),
+        ("a1", "p1", 1e-15),
+        ("A", "VPWR", 2e-15),
+        ("p1", "g1", 4e-15),
+        ("p1", "0", 5e-15),
     ] {
         let found = caps
             .iter()
@@ -750,7 +767,7 @@ fn lump_mode_contracts_cell_taps_without_losing_power_coupling() {
             .unwrap_or_else(|| panic!("{output}"));
         assert!((found.value.unwrap() - expected).abs() < 1e-27, "{output}");
     }
-    assert!(output.contains("X1 Y A VPWR VGND pfet"), "{output}");
+    assert!(output.contains("X1 y1 a1 p1 g1 pfet W=1U"), "{output}");
 }
 
 #[test]
