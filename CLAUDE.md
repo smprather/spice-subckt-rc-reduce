@@ -103,8 +103,8 @@ capacitors. Approximate TICER uses conductance-weighted redistribution.
 Every named rail is an independent capacitor endpoint. Lump projects each
 capacitor through its terminals' harmonic weights onto the island endpoints
 and reports the unrepresentable remainder per star island. Two-pin
-feedthroughs use a π model or retain an active tap in a T when the topology
-allows it. Islands with three or more endpoints become a star: the
+feedthroughs use a π model with one DC-equivalent resistor. Islands with
+three or more endpoints become a star: the
 elimination supplies the exact terminal conductance matrix, and
 `star::fit_spokes` minimises the relative squared error of `r_i + r_j`
 against the effective resistances with `r >= 0`. A fitted zero spoke is

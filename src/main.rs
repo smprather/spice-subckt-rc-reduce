@@ -8,6 +8,7 @@ use rcreduce::ports::{
     BodyTie, DEFAULT_BODY_MAX_RESISTANCE, ResistorShorts, short_fet_bodies_with_report,
 };
 use rcreduce::ticer::{TicerOptions, reduce_ticer_with_options};
+use rcreduce::value::format_netlist_value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::fs;
@@ -254,8 +255,12 @@ fn run_one(input: &str, output: &Path, args: &Args) -> Result<(), String> {
             }
             for star in &reduction.stars {
                 println!(
-                    "  Star: {} endpoints at {}, worst resistance error {:.3e}",
-                    star.endpoints, star.node, star.residual
+                    "  Star: {} endpoints, centre {}, worst resistance error {:.3e}, \
+                     unmatched capacitance {}",
+                    star.endpoints,
+                    star.center,
+                    star.residual,
+                    format_netlist_value(star.unmatched)
                 );
             }
         }

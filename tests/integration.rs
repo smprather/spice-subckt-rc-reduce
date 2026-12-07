@@ -919,6 +919,28 @@ fn threshold_shorting_of_device_taps_is_opt_in_and_reports_the_survivor() {
 }
 
 #[test]
+fn lump_verbose_reports_star_details() {
+    let input = temp_file("lump-star-input.sp");
+    let output = temp_file("lump-star-output.sp");
+    fs::write(
+        &input,
+        ".subckt cell A B C\nR1 A x 10\nR2 B x 20\nR3 C x 30\n.ends\n",
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+        .arg(input)
+        .arg("-o")
+        .arg(output)
+        .args(["-a", "lump", "-v"])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    let stdout = String::from_utf8(result.stdout).unwrap();
+    assert!(stdout.contains("Star: 3 endpoints"), "{stdout}");
+    assert!(stdout.contains("unmatched capacitance"), "{stdout}");
+}
+
+#[test]
 fn lump_verbose_reports_the_members_and_survivor() {
     let input = temp_file("lump-group-input.sp");
     let output = temp_file("lump-group-output.sp");

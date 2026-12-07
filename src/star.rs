@@ -238,6 +238,30 @@ pub fn fit_spokes(effective: &[Vec<f64>]) -> Option<(Vec<f64>, f64)> {
     worst.is_finite().then_some((spokes, worst))
 }
 
+/// Worst relative error of a set of spokes against the effective resistances.
+/// Pair entries that are not finite and positive are skipped.
+pub fn fit_error(effective: &[Vec<f64>], spokes: &[f64]) -> f64 {
+    let mut worst: f64 = 0.0;
+    for (left, row) in effective.iter().enumerate() {
+        for (right, &resistance) in row.iter().enumerate().skip(left + 1) {
+            if !resistance.is_finite() || resistance <= 0.0 {
+                continue;
+            }
+            let Some(&left_spoke) = spokes.get(left) else {
+                return f64::NAN;
+            };
+            let Some(&right_spoke) = spokes.get(right) else {
+                return f64::NAN;
+            };
+            let error = (left_spoke + right_spoke - resistance).abs() / resistance;
+            if error > worst {
+                worst = error;
+            }
+        }
+    }
+    worst
+}
+
 fn worst_error(spokes: &[f64], pairs: &[(usize, usize, f64)]) -> f64 {
     pairs
         .iter()

@@ -138,9 +138,8 @@ equipotential are recorded in comments. Modeled or symbolic capacitors
 retain their own instance semantics.
 
 An island touching one endpoint contracts to it. An island touching two
-becomes a feedthrough: a π model with one DC-equivalent resistor when the
-interior is passive, or a T model when a single interior tap must stay. An
-island touching three or more becomes a star: one center node with one spoke
+becomes a feedthrough: a π model with one DC-equivalent resistor. An island
+touching three or more becomes a star: one center node with one spoke
 to every endpoint, fitted so that each pair's spoke sum best matches the
 island's exact effective resistance. The fit is exact for three endpoints
 and a relative least-squares approximation above that. Each star reports its
@@ -310,7 +309,7 @@ so the kernel is inherently sequential.
 ## Development
 
 ```
-cargo test          # 69 tests
+cargo test          # 145 tests
 cargo clippy --all-targets
 cargo fmt --check
 ```
@@ -324,7 +323,8 @@ Source layout:
 | `src/value.rs` | SPICE engineering-notation parse and format |
 | `src/graph.rs` | RC network graph |
 | `src/ticer.rs` | TICER elimination |
-| `src/lump.rs` | LPE island contraction and feedthrough π and T models |
+| `src/lump.rs` | LPE island contraction, feedthrough π model, and star wiring |
+| `src/star.rs` | Effective resistances and the nonnegative star spoke fit |
 | `src/merge.rs` | Merge-rule reduction |
 | `src/ports.rs` | Supply/ground detection via resistor shorts |
 

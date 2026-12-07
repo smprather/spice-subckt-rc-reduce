@@ -249,7 +249,7 @@ fn star_does_not_introduce_node_zero() {
 fn star_center_names_avoid_existing_nodes() {
     let original = cell(
         "lump-star-name",
-        "R1 A x 10\nR2 B x 20\nR3 C x 30\nC1 x Nlump_0001 2p",
+        "R1 A x 10\nR2 B x 20\nR3 C x 30\nC1 x LUMP_CENTER_0001 2p",
         "A B C",
     );
     let result = reduce_lump(&original, &BTreeSet::new()).unwrap();
@@ -271,8 +271,107 @@ fn star_center_names_avoid_existing_nodes() {
                 .all(|endpoint| node.as_str() != *endpoint)
         })
         .expect("star centre");
-    assert_ne!(center, "Nlump_0001");
+    assert!(!center.eq_ignore_ascii_case("lump_center_0001"), "{center}");
+    assert!(center.starts_with("lump_center_"), "{center}");
     assert!(nodes.len() > 3);
+}
+
+#[test]
+fn star_keeps_positive_sub_microohm_spokes() {
+    let original = cell(
+        "lump-star-nano",
+        "R1 A x 1e-9\nR2 B x 1e-9\nR3 C x 1e-9",
+        "A B C",
+    );
+    let result = reduce_lump(&original, &BTreeSet::new()).unwrap();
+    let spokes = star_spokes(&result, &["A", "B", "C"]);
+
+    for value in spokes.values() {
+        assert!(*value < 1e-8, "{spokes:?}");
+    }
+    assert!(
+        result
+            .elements
+            .iter()
+            .any(|part| part.raw_line.contains("lump star:"))
+    );
+}
+
+#[test]
+fn lump_retains_a_zero_resistor_in_a_star_island() {
+    let original = cell("lump-star-zero", "R1 A x 10\nR2 B x 10\nR3 C x 0", "A B C");
+    let result = reduce_lump(&original, &BTreeSet::new()).unwrap();
+
+    assert_eq!(
+        result
+            .elements
+            .iter()
+            .filter(|part| part.element_type == "R")
+            .count(),
+        3
+    );
+    assert!(
+        result
+            .elements
+            .iter()
+            .any(|part| part.raw_line.starts_with("* lump retained resistor island"))
+    );
+}
+
+#[test]
+fn star_keeps_a_two_device_terminal_island_as_one_resistor() {
+    let original = cell(
+        "lump-two-terminals",
+        "X1 D G S B nch_mac W=1u\nR1 D S 10",
+        "Y",
+    );
+    let result = reduce_lump(&original, &BTreeSet::new()).unwrap();
+
+    assert_eq!(
+        result
+            .elements
+            .iter()
+            .filter(|part| part.element_type == "R")
+            .count(),
+        1
+    );
+    assert_eq!(value_between(&result, "R", "D", "S"), 10.0);
+    assert!(
+        result
+            .elements
+            .iter()
+            .any(|part| part.raw_line == "X1 D G S B nch_mac W=1u")
+    );
+}
+
+#[test]
+fn held_capacitors_keep_probe_nodes_observed() {
+    let original = cell(
+        "lump-cap-probe",
+        "R1 A x 10\nR2 B x 10\nR3 C x 10\nR4 y z 5\nR5 z D 5\n\
+         C1 C y C={expr} V=V(z)",
+        "A B C D",
+    );
+    let result = reduce_lump(&original, &BTreeSet::new()).unwrap();
+
+    assert!(
+        result
+            .elements
+            .iter()
+            .any(|part| part.raw_line == "R4 y z 5")
+    );
+    assert!(
+        result
+            .elements
+            .iter()
+            .any(|part| part.raw_line == "R5 z D 5")
+    );
+    assert!(
+        result
+            .elements
+            .iter()
+            .any(|part| part.raw_line.starts_with("* lump retained resistor island"))
+    );
 }
 
 #[test]
