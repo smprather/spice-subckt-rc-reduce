@@ -17,7 +17,9 @@ fn invert(matrix: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
         .collect();
     for column in 0..count {
         let pivot = (column..count).max_by(|&left, &right| {
-            work[left][column].abs().total_cmp(&work[right][column].abs())
+            work[left][column]
+                .abs()
+                .total_cmp(&work[right][column].abs())
         })?;
         if !work[pivot][column].is_finite() || work[pivot][column] == 0.0 {
             return None;
