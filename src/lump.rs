@@ -436,34 +436,41 @@ fn contracted_groups(nodes: &Nodes, placements: &[Placement]) -> Vec<LumpedGroup
         .collect()
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Placement {
     Fixed(usize),
-    Split {
-        nodes: [usize; 3],
-        weights: [f64; 3],
-    },
+    Split(Vec<(usize, f64)>),
 }
 
 impl Placement {
-    fn split(nodes: [usize; 3], weights: [f64; 3]) -> Self {
+    fn split(nodes: &[usize], weights: &[f64]) -> Self {
         if let Some(index) = weights.iter().position(|&weight| weight == 1.0) {
             return Self::Fixed(nodes[index]);
         }
-        Self::Split { nodes, weights }
+        let mut targets = BTreeMap::<usize, f64>::new();
+        for (&node, &weight) in nodes.iter().zip(weights) {
+            if weight != 0.0 {
+                *targets.entry(node).or_default() += weight;
+            }
+        }
+        Self::Split(targets.into_iter().collect())
     }
 
-    fn fixed_node(self) -> Option<usize> {
+    fn fixed_node(&self) -> Option<usize> {
         match self {
-            Self::Fixed(node) => Some(node),
-            Self::Split { .. } => None,
+            Self::Fixed(node) => Some(*node),
+            Self::Split(_) => None,
         }
     }
 
-    fn weights(self) -> [(usize, f64); 3] {
+    fn weight_pairs(&self, mut visit: impl FnMut(usize, f64)) {
         match self {
-            Self::Fixed(node) => [(node, 1.0), (node, 0.0), (node, 0.0)],
-            Self::Split { nodes, weights } => std::array::from_fn(|i| (nodes[i], weights[i])),
+            Self::Fixed(node) => visit(*node, 1.0),
+            Self::Split(targets) => {
+                for &(node, weight) in targets {
+                    visit(node, weight);
+                }
+            }
         }
     }
 }
@@ -479,8 +486,6 @@ fn add_capacitance(
     if value == 0.0 {
         return 0.0;
     }
-    let first = placements[left].weights();
-    let second = placements[right].weights();
     let mut conserved = 0.0;
     if roots[left] == roots[right]
         && (placements[left].fixed_node().is_none() || placements[right].fixed_node().is_none())
@@ -488,10 +493,12 @@ fn add_capacitance(
         // The projected plate voltage difference determines the capacitance
         // among retained terminals. Keep the pairs that require positive caps.
         let mut difference = BTreeMap::<usize, f64>::new();
-        for ((a, wa), (b, wb)) in first.into_iter().zip(second) {
-            *difference.entry(a).or_default() += wa;
-            *difference.entry(b).or_default() -= wb;
-        }
+        placements[left].weight_pairs(|node, weight| {
+            *difference.entry(node).or_default() += weight;
+        });
+        placements[right].weight_pairs(|node, weight| {
+            *difference.entry(node).or_default() -= weight;
+        });
         for (&a, &wa) in &difference {
             use std::ops::Bound::{Excluded, Unbounded};
             for (&b, &wb) in difference.range((Excluded(a), Unbounded)) {
@@ -504,8 +511,12 @@ fn add_capacitance(
         }
         return conserved;
     }
+    let mut first = Vec::new();
+    placements[left].weight_pairs(|node, weight| first.push((node, weight)));
+    let mut second = Vec::new();
+    placements[right].weight_pairs(|node, weight| second.push((node, weight)));
     for (a, weight_a) in first {
-        for (b, weight_b) in second {
+        for &(b, weight_b) in &second {
             if a == b || weight_a == 0.0 || weight_b == 0.0 {
                 continue;
             }
@@ -785,7 +796,7 @@ fn feedthrough(
     }
     let placements = weights
         .into_iter()
-        .map(|row| Placement::split(retained, row))
+        .map(|row| Placement::split(&retained, &row))
         .collect();
     Some(Feedthrough {
         resistors,
