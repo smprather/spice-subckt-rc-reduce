@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 /// Inverts a square matrix with Gauss-Jordan elimination and partial pivoting.
 fn invert(matrix: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> {
     let count = matrix.len();
@@ -105,4 +107,75 @@ pub fn effective_resistances(conductance: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> 
         }
     }
     Some(resistances)
+}
+
+/// Least-squares spoke resistances matching `r_i + r_j` to the effective
+/// resistance matrix, minimising the relative squared error with `r >= 0`.
+/// Returns the spokes and the worst relative error over the pairs.
+pub fn fit_spokes(effective: &[Vec<f64>]) -> (Vec<f64>, f64) {
+    let count = effective.len();
+    let mut pairs = Vec::new();
+    for (left, row) in effective.iter().enumerate() {
+        for (right, &resistance) in row.iter().enumerate().skip(left + 1) {
+            if resistance.is_finite() && resistance > 0.0 {
+                pairs.push((left, right, resistance, 1.0 / (resistance * resistance)));
+            }
+        }
+    }
+    let mut spokes = vec![0.0; count];
+    let mut fixed = vec![false; count];
+    loop {
+        let free: Vec<usize> = (0..count).filter(|&node| !fixed[node]).collect();
+        if free.is_empty() {
+            break;
+        }
+        let position_of: BTreeMap<usize, usize> = free
+            .iter()
+            .enumerate()
+            .map(|(position, &node)| (node, position))
+            .collect();
+        let mut matrix = vec![vec![0.0; free.len()]; free.len()];
+        let mut rhs = vec![0.0; free.len()];
+        for &(left, right, resistance, weight) in &pairs {
+            for (node, other) in [(left, right), (right, left)] {
+                let Some(&position) = position_of.get(&node) else {
+                    continue;
+                };
+                matrix[position][position] += weight;
+                rhs[position] += weight * resistance;
+                if let Some(&other) = position_of.get(&other) {
+                    matrix[position][other] += weight;
+                }
+            }
+        }
+        let Some(solution) = solve(&matrix, &rhs) else {
+            break;
+        };
+        let mut negative: Option<(f64, usize)> = None;
+        for (position, &value) in solution.iter().enumerate() {
+            if value < 0.0 && negative.is_none_or(|(worst, _)| value < worst) {
+                negative = Some((value, free[position]));
+            }
+        }
+        match negative {
+            Some((_, node)) => {
+                fixed[node] = true;
+                spokes[node] = 0.0;
+            }
+            None => {
+                for (position, value) in solution.into_iter().enumerate() {
+                    spokes[free[position]] = value;
+                }
+                break;
+            }
+        }
+    }
+    let mut worst: f64 = 0.0;
+    for &(left, right, resistance, _) in &pairs {
+        let error = (spokes[left] + spokes[right] - resistance).abs() / resistance;
+        if error > worst {
+            worst = error;
+        }
+    }
+    (spokes, worst)
 }
