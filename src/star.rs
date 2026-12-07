@@ -113,23 +113,61 @@ pub fn effective_resistances(conductance: &[Vec<f64>]) -> Option<Vec<Vec<f64>>> 
 
 /// Least-squares spoke resistances matching `r_i + r_j` to the effective
 /// resistance matrix, minimising the relative squared error with `r >= 0`.
-/// Returns the spokes and the worst relative error over the pairs.
-pub fn fit_spokes(effective: &[Vec<f64>]) -> (Vec<f64>, f64) {
+/// Returns the spokes and the worst relative error over the pairs, or `None`
+/// when the matrix is not a usable resistance matrix or the fit degenerates.
+/// A caller that gets `None` must keep the island intact: an all-zero star
+/// would short every endpoint together.
+pub fn fit_spokes(effective: &[Vec<f64>]) -> Option<(Vec<f64>, f64)> {
     let count = effective.len();
+    let scale = effective
+        .iter()
+        .flatten()
+        .fold(0.0_f64, |scale, value| scale.max(value.abs()));
+    let tolerance = scale * 1e-9;
     let mut pairs = Vec::new();
     for (left, row) in effective.iter().enumerate() {
         for (right, &resistance) in row.iter().enumerate().skip(left + 1) {
-            if resistance.is_finite() && resistance > 0.0 {
-                pairs.push((left, right, resistance, 1.0 / (resistance * resistance)));
+            if !resistance.is_finite() {
+                return None;
+            }
+            if resistance < -tolerance {
+                return None;
+            }
+            if resistance > 0.0 {
+                pairs.push((left, right, resistance));
             }
         }
     }
     let mut spokes = vec![0.0; count];
+    if pairs.is_empty() {
+        return Some((spokes, 0.0));
+    }
+    if count == 3 {
+        let (first, second, third) = (
+            effective[0][1].max(0.0),
+            effective[0][2].max(0.0),
+            effective[1][2].max(0.0),
+        );
+        spokes = vec![
+            (first + second - third) / 2.0,
+            (first + third - second) / 2.0,
+            (second + third - first) / 2.0,
+        ];
+        if spokes
+            .iter()
+            .any(|&spoke| !spoke.is_finite() || spoke < 0.0)
+        {
+            return None;
+        }
+        let worst = worst_error(&spokes, &pairs);
+        return worst.is_finite().then_some((spokes, worst));
+    }
     let mut fixed = vec![false; count];
     loop {
         let free: Vec<usize> = (0..count).filter(|&node| !fixed[node]).collect();
         if free.is_empty() {
-            break;
+            // Every spoke was driven to zero: the fit degenerated to a short.
+            return None;
         }
         let position_of: BTreeMap<usize, usize> = free
             .iter()
@@ -138,7 +176,8 @@ pub fn fit_spokes(effective: &[Vec<f64>]) -> (Vec<f64>, f64) {
             .collect();
         let mut matrix = vec![vec![0.0; free.len()]; free.len()];
         let mut rhs = vec![0.0; free.len()];
-        for &(left, right, resistance, weight) in &pairs {
+        for &(left, right, resistance) in &pairs {
+            let weight = 1.0 / (resistance * resistance);
             for (node, other) in [(left, right), (right, left)] {
                 let Some(&position) = position_of.get(&node) else {
                     continue;
@@ -150,11 +189,34 @@ pub fn fit_spokes(effective: &[Vec<f64>]) -> (Vec<f64>, f64) {
                 }
             }
         }
-        let Some(solution) = solve(&matrix, &rhs) else {
-            break;
-        };
+        // Equilibrate the normal equations: a wide resistance range otherwise
+        // makes them rank-deficient even though the network is well posed.
+        let scaling: Vec<f64> = (0..free.len())
+            .map(|index| matrix[index][index].sqrt())
+            .collect();
+        if scaling
+            .iter()
+            .any(|&value| !value.is_finite() || value <= 0.0)
+        {
+            return None;
+        }
+        for row in 0..free.len() {
+            for column in 0..free.len() {
+                matrix[row][column] /= scaling[row] * scaling[column];
+            }
+            rhs[row] /= scaling[row];
+        }
+        let solution = solve(&matrix, &rhs)?;
+        let solution: Vec<f64> = solution
+            .into_iter()
+            .zip(&scaling)
+            .map(|(value, scale)| value / scale)
+            .collect();
         let mut negative: Option<(f64, usize)> = None;
         for (position, &value) in solution.iter().enumerate() {
+            if !value.is_finite() {
+                return None;
+            }
             if value < 0.0 && negative.is_none_or(|(worst, _)| value < worst) {
                 negative = Some((value, free[position]));
             }
@@ -172,12 +234,15 @@ pub fn fit_spokes(effective: &[Vec<f64>]) -> (Vec<f64>, f64) {
             }
         }
     }
-    let mut worst: f64 = 0.0;
-    for &(left, right, resistance, _) in &pairs {
-        let error = (spokes[left] + spokes[right] - resistance).abs() / resistance;
-        if error > worst {
-            worst = error;
-        }
-    }
-    (spokes, worst)
+    let worst = worst_error(&spokes, &pairs);
+    worst.is_finite().then_some((spokes, worst))
+}
+
+fn worst_error(spokes: &[f64], pairs: &[(usize, usize, f64)]) -> f64 {
+    pairs
+        .iter()
+        .map(|&(left, right, resistance)| {
+            (spokes[left] + spokes[right] - resistance).abs() / resistance
+        })
+        .fold(0.0_f64, f64::max)
 }

@@ -256,7 +256,7 @@ budget with a 1 pS absolute floor:
 |---|---:|---|
 | TICER with body shorting | 942 | External pins and D/G/S taps pass through 1 GHz |
 | Approximate TICER, `τ = 1e-14` | 751 | External pins pass through 10 GHz. The D/G/S comparison fails. |
-| Lump | 29 | External pins pass through 400 MHz and fail through 1 GHz. All 532 resistors are eliminated. |
+| Lump | 468 | Worst error 2.6% at 10 GHz (VNB/X); fails the 0.1% port budget. 12 stars, 240 spokes, 228 capacitors. |
 
 These measurements isolate extracted RC. An external-pin comparison alone
 can miss changes at transistor taps.

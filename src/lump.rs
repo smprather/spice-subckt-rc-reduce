@@ -185,6 +185,13 @@ pub fn reduce_lump_with_report(
             .collect();
         let reason = if threshold.is_some() && external.len() > 1 {
             "threshold-selected resistor cluster touches more than one boundary"
+        } else if threshold.is_none()
+            && island
+                .resistors
+                .iter()
+                .any(|&(_, _, elem)| finite_conductance(elem).is_none())
+        {
+            "island resistance has no finite positive value"
         } else if voltage_conflicts.contains(root) {
             "voltage source across a resistor path"
         } else {
@@ -637,6 +644,11 @@ fn multiplier(elem: &Element) -> Option<f64> {
     (multiplier.is_finite() && multiplier > 0.0).then_some(multiplier)
 }
 
+fn finite_conductance(elem: &Element) -> Option<f64> {
+    let conductance = multiplier(elem)? / elem.value?;
+    (conductance.is_finite() && conductance > 0.0).then_some(conductance)
+}
+
 fn nominal_resistance(elem: &Element, left: &str, right: &str) -> Option<f64> {
     let value = elem.value?;
     if !elem.model.is_empty() {
@@ -816,10 +828,7 @@ fn eliminate(island: &Island<'_>, endpoints: &[usize]) -> Option<Elimination> {
         }
         let a = island.nodes.binary_search(&a).ok()?;
         let b = island.nodes.binary_search(&b).ok()?;
-        let conductance = multiplier(elem)? / elem.value?;
-        if !conductance.is_finite() || conductance <= 0.0 {
-            return None;
-        }
+        let conductance = finite_conductance(elem)?;
         *adjacency[a].entry(b).or_default() += conductance;
         *adjacency[b].entry(a).or_default() += conductance;
     }
@@ -905,7 +914,7 @@ fn star_model(
 ) -> Option<StarModel> {
     let elimination = eliminate(island, endpoints)?;
     let effective = effective_resistances(&elimination.conductance)?;
-    let (spokes, residual) = fit_spokes(&effective);
+    let (spokes, residual) = fit_spokes(&effective)?;
     let center_name = new_name('N', node_names, counter);
     nodes.add(&center_name);
     let center = nodes.id(&center_name);

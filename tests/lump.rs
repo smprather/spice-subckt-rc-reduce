@@ -52,7 +52,14 @@ fn contracts_one_terminal_islands_and_keeps_endpoint_capacitance() {
     assert_eq!(value_between(&result, "C", "Y", "y.t1"), 8e-12);
     assert_eq!(value_between(&result, "C", "A", "VDD"), 6e-12);
     assert_eq!(value_between(&result, "C", "a.t1", "vdd.t1"), 2e-12);
-    assert_eq!(value_between(&result, "C", "vdd.t1", "VSS"), 7e-12);
+    // The zero-ohm VSS tap has no finite conductance, so its island is kept.
+    assert!(
+        result
+            .elements
+            .iter()
+            .any(|part| part.raw_line == "R3 VSS vss.t1 0")
+    );
+    assert_eq!(value_between(&result, "C", "vdd.t1", "vss.t1"), 7e-12);
     assert_eq!(value_between(&result, "C", "Y", "isolated"), 2e-12);
     assert!(
         result
@@ -349,6 +356,45 @@ fn keeps_individual_capacitors_used_as_current_sensors() {
     // C1 stays as its own instance; C2 is projected onto the same pair.
     let total = value_between(&result, "C", "a.t1", "0");
     assert!((total - 5e-12).abs() < 1e-25, "{total}");
+}
+
+#[test]
+fn star_keeps_a_wide_supply_island_from_shorting() {
+    let original = cell(
+        "lump-star-supply",
+        "R1 VDD VSS 0.001\nR2 VDD VDDQ 1e6\nR3 VSS VDDQ 1e6\nR4 VDDQ VSSQ 1e6",
+        "VDD VSS VDDQ VSSQ",
+    );
+    let result = reduce_lump(&original, &BTreeSet::new()).unwrap();
+    let spokes = star_spokes(&result, &["VDD", "VSS", "VDDQ", "VSSQ"]);
+
+    let direct = value_between(&result, "R", "VDD", "VSS");
+    let star =
+        spokes.get("VDD").copied().unwrap_or(0.0) + spokes.get("VSS").copied().unwrap_or(0.0);
+    let preserved = if spokes.is_empty() { direct } else { star };
+    assert!(
+        preserved > 1e-4 && preserved < 1e-2,
+        "supply path was not preserved: direct={direct} star={star} {spokes:?}"
+    );
+}
+
+#[test]
+fn lump_retains_unreadable_resistors_when_one_endpoint_would_contract() {
+    let original = cell("lump-opaque-contract", "R1 A x R={r}\nR2 A y 0", "A");
+    let result = reduce_lump(&original, &BTreeSet::new()).unwrap();
+
+    assert!(
+        result
+            .elements
+            .iter()
+            .any(|part| part.raw_line == "R1 A x R={r}")
+    );
+    assert!(
+        result
+            .elements
+            .iter()
+            .any(|part| part.raw_line == "R2 A y 0")
+    );
 }
 
 #[test]
