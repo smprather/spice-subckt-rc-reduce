@@ -23,7 +23,7 @@ fn temp_file(name: &str) -> PathBuf {
 #[test]
 fn cli_accepts_argparse_compatible_forms() {
     let out = temp_file("cli-equals.subckt");
-    let status = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+    let status = Command::new(env!("CARGO_BIN_EXE_rc-reduce"))
         .arg(testdata("rc_pi.subckt"))
         .arg(format!("--output={}", out.display()))
         .arg("--algorithm=merge")
@@ -39,7 +39,7 @@ fn cli_accepts_argparse_compatible_forms() {
     // mistaken for another option. Negative thresholds are then rejected on
     // their own merits, which is what the error text confirms.
     let out = temp_file("cli-negative.subckt");
-    let result = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+    let result = Command::new(env!("CARGO_BIN_EXE_rc-reduce"))
         .arg(testdata("rc_pi.subckt"))
         .arg("-o")
         .arg(&out)
@@ -55,7 +55,7 @@ fn cli_accepts_argparse_compatible_forms() {
 #[test]
 fn cli_rejects_non_numeric_thresholds() {
     let out = temp_file("cli-nan.subckt");
-    let result = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+    let result = Command::new(env!("CARGO_BIN_EXE_rc-reduce"))
         .arg(testdata("rc_pi.subckt"))
         .arg("-o")
         .arg(&out)
@@ -84,7 +84,7 @@ fn cli_defaults_power_and_ground_ports_to_auto() {
     )
     .unwrap();
 
-    let output_text = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+    let output_text = Command::new(env!("CARGO_BIN_EXE_rc-reduce"))
         .arg(&input)
         .arg("-o")
         .arg(&output)
@@ -273,7 +273,7 @@ fn reduce_text(name: &str, netlist: &str, extra: &[&str]) -> String {
     let input = temp_file(&format!("{name}-in.subckt"));
     let output = temp_file(&format!("{name}-out.subckt"));
     fs::write(&input, netlist).unwrap();
-    let status = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+    let status = Command::new(env!("CARGO_BIN_EXE_rc-reduce"))
         .arg(&input)
         .arg("-o")
         .arg(&output)
@@ -357,7 +357,7 @@ fn cli_reports_an_unreadable_rc_value() {
     )
     .unwrap();
 
-    let result = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+    let result = Command::new(env!("CARGO_BIN_EXE_rc-reduce"))
         .arg(&input)
         .arg("-o")
         .arg(&output)
@@ -389,7 +389,7 @@ fn parallel_reduction_matches_sequential_byte_for_byte() {
     let mut outputs = Vec::new();
     for jobs in ["1", "2", "8"] {
         let output = temp_file(&format!("jobs-{jobs}.subckt"));
-        let result = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+        let result = Command::new(env!("CARGO_BIN_EXE_rc-reduce"))
             .arg(&input)
             .arg("-o")
             .arg(&output)
@@ -410,7 +410,7 @@ fn parallel_reduction_matches_sequential_byte_for_byte() {
 
 #[test]
 fn cli_rejects_a_zero_job_count() {
-    let result = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+    let result = Command::new(env!("CARGO_BIN_EXE_rc-reduce"))
         .arg(testdata("rc_pi.subckt"))
         .arg("-o")
         .arg(temp_file("jobs-zero.subckt"))
@@ -459,7 +459,7 @@ fn reduces_many_files_in_one_invocation() {
     }
 
     let inputs: Vec<_> = (0..4).map(|f| dir.join(format!("lib{f}.subckt"))).collect();
-    let result = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+    let result = Command::new(env!("CARGO_BIN_EXE_rc-reduce"))
         .args(&inputs)
         .arg("--output-dir")
         .arg(&out)
@@ -486,7 +486,7 @@ fn a_bad_file_does_not_abandon_the_rest_of_the_batch() {
     fs::write(dir.join("good.subckt"), cell_netlist("g", 2)).unwrap();
     fs::write(dir.join("bad.subckt"), "not a netlist\n").unwrap();
 
-    let result = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+    let result = Command::new(env!("CARGO_BIN_EXE_rc-reduce"))
         .arg(dir.join("bad.subckt"))
         .arg(dir.join("good.subckt"))
         .arg("--output-dir")
@@ -506,7 +506,7 @@ fn refuses_to_overwrite_inputs_and_mixed_output_flags() {
     let input = dir.join("cell.subckt");
     fs::write(&input, cell_netlist("g", 1)).unwrap();
 
-    let overwrite = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+    let overwrite = Command::new(env!("CARGO_BIN_EXE_rc-reduce"))
         .arg(&input)
         .arg("--output-dir")
         .arg(&dir)
@@ -519,7 +519,7 @@ fn refuses_to_overwrite_inputs_and_mixed_output_flags() {
         String::from_utf8_lossy(&overwrite.stderr)
     );
 
-    let both = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+    let both = Command::new(env!("CARGO_BIN_EXE_rc-reduce"))
         .arg(&input)
         .arg("-o")
         .arg(temp_file("guard.subckt"))
@@ -529,7 +529,7 @@ fn refuses_to_overwrite_inputs_and_mixed_output_flags() {
         .unwrap();
     assert!(!both.status.success());
 
-    let many_with_single_output = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+    let many_with_single_output = Command::new(env!("CARGO_BIN_EXE_rc-reduce"))
         .arg(&input)
         .arg(&input)
         .arg("-o")
@@ -595,7 +595,7 @@ fn no_negative_passive_ever_reaches_the_output() {
     )
     .unwrap();
 
-    let result = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+    let result = Command::new(env!("CARGO_BIN_EXE_rc-reduce"))
         .arg(&input)
         .arg("-o")
         .arg(&output)
@@ -631,7 +631,7 @@ fn rejects_colliding_batch_destinations_and_writes_unrelated_inputs() {
         fs::write(path, ".subckt cell a b\nR1 a b 100\n.ends\n").unwrap();
     }
     let output = dir.join("output");
-    let result = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+    let result = Command::new(env!("CARGO_BIN_EXE_rc-reduce"))
         .args([&one, &two, &independent])
         .arg("--output-dir")
         .arg(&output)
@@ -656,7 +656,7 @@ fn rejects_output_aliases_of_source_files() {
     let hardlink = dir.join("hardlink.sp");
     fs::hard_link(&input, &hardlink).unwrap();
     for (flag, destination) in [("--output-dir", alias), ("-o", hardlink)] {
-        let result = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+        let result = Command::new(env!("CARGO_BIN_EXE_rc-reduce"))
             .arg(&input)
             .arg(flag)
             .arg(destination)
@@ -692,7 +692,7 @@ fn cli_explains_retained_nodes_and_body_ties() {
          M1 a b VSS bulk NMOS\nR3 bulk VSS 1\n.ends\n",
     )
     .unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+    let result = Command::new(env!("CARGO_BIN_EXE_rc-reduce"))
         .arg(input)
         .arg("-o")
         .arg(output)
@@ -841,7 +841,7 @@ fn atomic_output_preserves_existing_permissions_and_refuses_symlink_destinations
     fs::write(&input, ".subckt cell a b\nR1 a b 1\n.ends\n").unwrap();
     fs::write(&target, "").unwrap();
     fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
-    let binary = env!("CARGO_BIN_EXE_spice-subckt-rc-reduce");
+    let binary = env!("CARGO_BIN_EXE_rc-reduce");
     let result = Command::new(binary)
         .arg(&input)
         .arg("-o")
@@ -878,7 +878,7 @@ fn threshold_shorting_of_device_taps_is_opt_in_and_reports_the_survivor() {
     .unwrap();
     let run = |name: &str, extra: &[&str]| {
         let output = temp_file(name);
-        let result = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+        let result = Command::new(env!("CARGO_BIN_EXE_rc-reduce"))
             .arg(&input)
             .arg("-o")
             .arg(&output)
@@ -927,7 +927,7 @@ fn lump_verbose_reports_star_details() {
         ".subckt cell A B C\nR1 A x 10\nR2 B x 20\nR3 C x 30\n.ends\n",
     )
     .unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+    let result = Command::new(env!("CARGO_BIN_EXE_rc-reduce"))
         .arg(input)
         .arg("-o")
         .arg(output)
@@ -949,7 +949,7 @@ fn lump_verbose_reports_the_members_and_survivor() {
         ".subckt cell IN OUT\nR1 in t 5\nC1 t OUT 1p\n.ends\n",
     )
     .unwrap();
-    let result = Command::new(env!("CARGO_BIN_EXE_spice-subckt-rc-reduce"))
+    let result = Command::new(env!("CARGO_BIN_EXE_rc-reduce"))
         .arg(input)
         .arg("-o")
         .arg(output)

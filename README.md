@@ -1,4 +1,4 @@
-# spice-subckt-rc-reduce
+# rc-reduce
 
 Reduces parasitic RC networks in SPICE subcircuit (`.subckt`) models produced by
 IC layout extraction (PEX), so they simulate faster while preserving electrical
@@ -26,20 +26,20 @@ Requires Rust 1.96+ and Cargo.
 cargo build --release
 ```
 
-The binary lands at `target/release/spice-subckt-rc-reduce`.
+The binary lands at `target/release/rc-reduce`.
 
 ## Quick start
 
 One file:
 
 ```
-spice-subckt-rc-reduce cell.subckt -o cell_reduced.subckt -v
+rc-reduce cell.subckt -o cell_reduced.subckt -v
 ```
 
 A whole library in one invocation, one output per input:
 
 ```
-spice-subckt-rc-reduce cells/*.subckt --output-dir reduced/
+rc-reduce cells/*.subckt --output-dir reduced/
 ```
 
 ## Options
@@ -71,26 +71,26 @@ Exactly one of `-o` / `--output-dir` is required. Options accept both
 
 ```
 # Lump extracted standard-cell routing and keep coupling between nets
-spice-subckt-rc-reduce cell.pex_rc.spice -o cell_lumped.spice -a lump
+rc-reduce cell.pex_rc.spice -o cell_lumped.spice -a lump
 
 # Inspect conservative TICER decisions in a JSON report
-spice-subckt-rc-reduce cell.pex_rc.spice -o cell_reduced.spice --explain
+rc-reduce cell.pex_rc.spice -o cell_reduced.spice --explain
 
 # Algebraic series and parallel reduction
-spice-subckt-rc-reduce block.subckt -o block_reduced.subckt -a merge
+rc-reduce block.subckt -o block_reduced.subckt -a merge
 
 # Short extracted resistors below 50 ohms, including device taps
-spice-subckt-rc-reduce cell.pex_rc.spice -o cell_partial.spice \
+rc-reduce cell.pex_rc.spice -o cell_partial.spice \
     -a merge --r-threshold 50 --short-device-resistors -v
 
 # Standard-cell flow: release body nodes for elimination
-spice-subckt-rc-reduce cell.pex_rc.spice -o cell_r.spice --short-body-to-rail
+rc-reduce cell.pex_rc.spice -o cell_r.spice --short-body-to-rail
 
 # Name the supplies explicitly instead of auto-detecting
-spice-subckt-rc-reduce block.subckt -o out.subckt --power-ports VDD,VDDIO --ground-ports VSS
+rc-reduce block.subckt -o out.subckt --power-ports VDD,VDDIO --ground-ports VSS
 
 # Batch a cell library, bounded to 8 workers
-spice-subckt-rc-reduce lib/*.subckt --output-dir reduced/ --jobs 8
+rc-reduce lib/*.subckt --output-dir reduced/ --jobs 8
 ```
 
 ## How reduction works
@@ -223,20 +223,20 @@ hierarchy and select the library corner before measurement.
 
 ```bash
 # Check settled switched charge with DC conduction subtracted.
-validation/charge-conservation.py --binary target/release/spice-subckt-rc-reduce \
+validation/charge-conservation.py --binary target/release/rc-reduce \
     --flag=--short-body-to-rail cells/*.pex_rc.spice
 
 # Select the smallest passing TICER candidate over a 100 kHz to 10 GHz band.
-validation/port-response.py --binary target/release/spice-subckt-rc-reduce \
+validation/port-response.py --binary target/release/rc-reduce \
     --start-hz 1e5 --stop-hz 1e10 --tolerance 0.01 --flag=--approximate \
     --tau-candidates 0,1e-15,1e-14,1e-13 --output-dir reduced/ cells/*.pex_rc.spice
 
 # Score the lumped approximation over the same band.
-validation/port-response.py --binary target/release/spice-subckt-rc-reduce \
+validation/port-response.py --binary target/release/rc-reduce \
     --start-hz 1e5 --stop-hz 1e10 --flag=--algorithm=lump cell.pex_rc.spice
 
 # Benchmark a passive multiport model on a synthetic coupled RC mesh.
-validation/passive-macromodel.py --binary target/release/spice-subckt-rc-reduce
+validation/passive-macromodel.py --binary target/release/rc-reduce
 ```
 
 The port-response tool measures DC and the complex AC admittance matrix,
