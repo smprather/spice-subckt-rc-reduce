@@ -48,7 +48,7 @@ rc-reduce cells/*.subckt --output-dir reduced/
 |---|---|---|
 | `-o, --output <FILE>` | Output file. Single input only. | — |
 | `--output-dir <DIR>` | Output directory, one file per input. Created if absent. | — |
-| `-a, --algorithm <NAME>` | `ticer`, `merge`, or `lump` | `ticer` |
+| `-a, --algorithm <NAME>` | `ticer`, `merge`, `lump`, or `ideal-cell` | `ticer` |
 | `--tau <VALUE>` | TICER elimination threshold, seconds | `1e-14` |
 | `--max-fill <N>` | TICER max fill-in edges per elimination | `6` |
 | `--r-threshold <R>` | Merge: collapse resistors below this value | `0` (off) |
@@ -59,7 +59,7 @@ rc-reduce cells/*.subckt --output-dir reduced/
 | `--short-body-to-rail` | Tie recognized FET bodies to a unique local rail | off |
 | `--body-max-resistance <R>` | Maximum body-to-port path resistance in ohms | `2500` |
 | `--fet-models <LIST>` | Additional four-terminal FET wrapper names | empty |
-| `--merge-devices` | Combine compatible parallel MOSFETs by summing `m` | on for `lump` |
+| `--merge-devices` | Combine compatible parallel MOSFETs by summing `m` | on for `lump` and `ideal-cell` |
 | `--no-merge-devices` | Keep parallel devices as separate instances | — |
 | `--approximate` | Allow approximate TICER capacitance redistribution | off |
 | `--explain` | Emit one JSON report per subcircuit to stdout | off |
@@ -156,9 +156,29 @@ kept distinct. Lump mode is intended for fast functional simulation where
 internal wire delay and supply droop can be approximated by a compact
 resistive network.
 
+### Ideal wiring for static CMOS cells
+
+Use `-a ideal-cell` when extracted resistors represent cell wiring you want
+to treat as ideal:
+
+```sh
+rc-reduce extracted.spice -o compact.spice -a ideal-cell
+```
+
+This shorts numeric linear wiring resistors, including device taps and
+internal signal wiring. It rejects resistor islands that join distinct
+protected nodes, as well as resistors whose value or current measurement
+cannot be reduced. It sums parallel linear caps and combines series caps
+whose shared node connects only those two caps. The default MOSFET merge
+then combines compatible fingers, including four-pin MOSFET subcircuit
+instances. Use `--fet-models` for wrappers with custom model names. Distinct
+models, connections or device parameters can require separate instances.
+Use this mode for ideal-wire cell views when internal wire delay and supply
+droop can be omitted.
+
 ### Parallel MOSFET merging
 
-`lump` runs this pass after it collapses the routing resistors. The pass
+`lump` and `ideal-cell` run this pass after reducing the routing resistors. The pass
 combines compatible primitive MOSFETs and recognized four-terminal wrappers
 that share the same terminal connections, model, and electrical parameters.
 The resulting instance retains the sum of the input multiplicities in `m`.

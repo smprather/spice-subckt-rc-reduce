@@ -79,6 +79,61 @@ fn lump_combines_parallel_inverter_fingers_by_default() {
 }
 
 #[test]
+fn ideal_cell_shorts_fet_taps_and_merges_linear_caps() {
+    let body = "XN0 Y0 A VSS VSS sg13_lv_nmos w=1u l=0.1u m=2\n\
+                XN1 Y1 A VSS VSS sg13_lv_nmos w=1u l=0.1u m=3\n\
+                XP0 Y0 A VDD VDD sg13_lv_pmos w=2u l=0.1u\n\
+                XP1 Y1 A VDD VDD sg13_lv_pmos w=2u l=0.1u\n\
+                R0 Y Y0 100\n\
+                R1 Y0 Y1 0\n\
+                C0 Y0 VSS 2f\n\
+                C1 Y1 VSS 3f\n\
+                C2 Y floating 4f\n\
+                C3 floating VSS 4f\n\
+                C4 Y A 4f\n\
+                C5 A VSS 4f";
+    let reduced = reduce_fixture("ideal-cell", body, &["-a", "ideal-cell"]);
+    let fets: Vec<_> = reduced
+        .elements
+        .iter()
+        .filter(|e| e.element_type == "X")
+        .collect();
+    assert_eq!(fets.len(), 2);
+    assert!(fets.iter().all(|e| e.nodes[0] == "Y" || e.nodes[2] == "Y"));
+    assert_eq!(instance_param(&fets[0].raw_line, "m"), "5");
+    assert_eq!(instance_param(&fets[1].raw_line, "m"), "2");
+    assert!(!reduced.elements.iter().any(|e| e.element_type == "R"));
+    let caps: Vec<_> = reduced
+        .elements
+        .iter()
+        .filter(|e| e.element_type == "C")
+        .collect();
+    assert_eq!(caps.len(), 3); // A is a port and cannot be a series junction.
+    let combined = caps
+        .iter()
+        .find(|cap| cap.nodes.contains(&"Y".to_string()) && cap.nodes.contains(&"VSS".to_string()))
+        .unwrap();
+    assert!((combined.value.unwrap() - 7e-15).abs() < 1e-25);
+}
+
+#[test]
+fn ideal_cell_rejects_shorting_independent_ports() {
+    let source = temp_file("ideal-cell-feedthrough.spice");
+    let output = temp_file("ideal-cell-feedthrough-out.spice");
+    fs::write(&source, ".subckt cell A Y\nR0 A Y 1\n.ends cell\n").unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_rc-reduce"))
+        .arg(&source)
+        .arg("-o")
+        .arg(&output)
+        .args(["-a", "ideal-cell"])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("distinct boundary nodes"));
+    fs::remove_file(source).unwrap();
+}
+
+#[test]
 fn explicit_ticer_merge_retains_four_distinct_buffer_devices() {
     let body = "MN0 B A VSS VSS nmos w=1u l=0.1u m=1\n\
                 MN1 B A VSS VSS nmos w=1u l=0.1u m=2\n\

@@ -53,6 +53,26 @@ pub fn reduce_lump_with_report(
     threshold: Option<f64>,
     report: bool,
 ) -> Result<LumpReduction, String> {
+    reduce_islands(subckt, protected, threshold, report, false)
+}
+
+/// Short extracted wires for a static CMOS cell while keeping independent
+/// external nets distinct. An island that would join boundary nets is an error.
+pub fn reduce_ideal_cell(
+    subckt: &Subcircuit,
+    protected: &BTreeSet<String>,
+    report: bool,
+) -> Result<LumpReduction, String> {
+    reduce_islands(subckt, protected, None, report, true)
+}
+
+fn reduce_islands(
+    subckt: &Subcircuit,
+    protected: &BTreeSet<String>,
+    threshold: Option<f64>,
+    report: bool,
+    ideal: bool,
+) -> Result<LumpReduction, String> {
     if threshold.is_some_and(|limit| !limit.is_finite() || limit < 0.0) {
         return Err("lump resistor threshold must be finite and nonnegative".to_string());
     }
@@ -91,6 +111,12 @@ pub fn reduce_lump_with_report(
             }
             boundary.extend([nodes.id(left), nodes.id(right)]);
             continue;
+        }
+        if ideal && nominal_resistance(elem, left, right).is_none() {
+            return Err(format!(
+                "{}: ideal-cell needs a numeric linear resistor",
+                elem.name
+            ));
         }
         if let Some(limit) = threshold {
             let Some(resistance) = nominal_resistance(elem, left, right) else {
@@ -135,7 +161,7 @@ pub fn reduce_lump_with_report(
         }
         let count = device_terminal_count(elem);
         observed.extend(elem.nodes[count..].iter().map(|node| nodes.id(node)));
-        if threshold.is_none() {
+        if threshold.is_none() && (!ideal || count == 0) {
             let terminals = terminal_count(elem);
             boundary.extend(elem.nodes[..terminals].iter().map(|node| nodes.id(node)));
         }
@@ -181,9 +207,20 @@ pub fn reduce_lump_with_report(
             .copied()
             .filter(|node| boundary.contains(node))
             .collect();
+        if ideal && (external.len() > 1 || voltage_conflicts.contains(root)) {
+            let endpoints: Vec<_> = external
+                .iter()
+                .map(|&node| nodes.names[node].as_str())
+                .collect();
+            return Err(format!(
+                "ideal-cell cannot short distinct boundary nodes: {}",
+                endpoints.join(", ")
+            ));
+        }
         let reason = if threshold.is_some() && external.len() > 1 {
             "threshold-selected resistor cluster touches more than one boundary"
         } else if threshold.is_none()
+            && !ideal
             && island
                 .resistors
                 .iter()
