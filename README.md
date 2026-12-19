@@ -61,6 +61,9 @@ rc-reduce cells/*.subckt --output-dir reduced/
 | `--fet-models <LIST>` | Additional four-terminal FET wrapper names | empty |
 | `--merge-devices` | Combine compatible parallel MOSFETs by summing `m` | on for `lump` and `ideal-cell` |
 | `--no-merge-devices` | Keep parallel devices as separate instances | — |
+| `--merge-key-params <LIST>` | Only these parameters must match to merge; other numeric ones are `m`-weighted averaged | all must match |
+| `--merge-bucket <N>` | Merge at most `N` fingers into each instance | no cap |
+| `--merge-sort-param <NAME>` | Sort each group by this parameter before bucketing (needs `--merge-bucket`) | input order |
 | `--approximate` | Allow approximate TICER capacitance redistribution | off |
 | `--explain` | Emit one JSON report per subcircuit to stdout | off |
 | `-j, --jobs <N>` | Subcircuits reduced in parallel | CPU count |
@@ -201,6 +204,33 @@ fingers that have the same orientation.
 Use `--no-merge-devices` to retain all device instances, or
 `--merge-devices` to request merging with another reduction algorithm.
 
+#### Keyed and bucketed merging
+
+By default every parameter except `m` and the junction areas and perimeters
+must match. Extracted cells usually give each finger different layout
+parameters, so strict matching often merges nothing. Three options relax it.
+None of them names a PDK parameter; which parameters are electrically inert
+depends on the model, so the site supplies the list.
+
+- `--merge-key-params w,l,nfin,...` groups fingers that agree on the listed
+  parameters, compared case-insensitively. Listing one of a drain/source pair
+  (`sa`, `nrd`, `rbpd`, ...) also keys its partner. Other finite numeric
+  parameters are replaced by their `m`-weighted mean, so their first moment
+  over the merged fingers is preserved. A value every finger shares keeps its
+  original spelling. Other symbolic parameters must still match, and every
+  averaged parameter must be present on all fingers. Junctions left out of the
+  list keep the default positive-value averaging; listed junctions must match.
+  Integer mode selectors are averaged like any other number, so list them.
+- `--merge-bucket N` splits each group into consecutive runs of at most `N`
+  fingers. `1` merges nothing; a value at least the group size merges it whole.
+- `--merge-sort-param NAME` sorts each group by that numeric parameter before
+  bucketing, so each instance spans a narrow range of it. Ties keep input
+  order. Name the parameter explicitly: an inert one with sentinel values
+  would sort meaninglessly.
+
+Each merged instance keeps the name and position of its earliest input finger.
+`--no-merge-devices` disables merging even when these options are given.
+
 ### Body shorting for standard cells
 
 `--short-body-to-rail` retargets a recognized MOS body to its unique declared
@@ -338,8 +368,10 @@ colliding destinations are rejected. The reducer atomically replaces regular
 files and preserves their permissions.
 
 `--explain` writes JSON Lines with before/after counts, detected rails, retained
-nodes and their reasons, merged groups with their survivor names, and body-tie
-outcomes. The `-v` text report also lists each merged group and its survivor.
+nodes and their reasons, merged node groups with their survivor names, merged
+devices (`merged_devices`: survivor, members and resulting `m`), and body-tie
+outcomes. The `-v` text report also lists each merged node group and each
+device merge with its survivor.
 Batch records follow input order.
 
 ## Performance

@@ -1,4 +1,4 @@
-use rcreduce::device_merge::merge_parallel_devices;
+use rcreduce::device_merge::{MergeOptions, merge_parallel_devices, merge_parallel_devices_with};
 use rcreduce::parser::{Subcircuit, parse_file};
 use rcreduce::value::parse_value;
 use std::collections::BTreeSet;
@@ -381,4 +381,285 @@ fn atto_junction_areas_average_at_their_real_scale() {
     let key = if elem.nodes[0] == "Y" { "ad" } else { "as" };
     let area = parse_value(instance_param(&elem.raw_line, key)).unwrap();
     assert!((area - 55e-18).abs() < 1e-27, "{key}={area}");
+}
+
+fn keyed(names: &[&str]) -> MergeOptions {
+    MergeOptions {
+        key_params: Some(names.iter().map(|name| name.to_string()).collect()),
+        ..MergeOptions::default()
+    }
+}
+
+fn param_f64(elem: &rcreduce::parser::Element, name: &str) -> f64 {
+    parse_value(instance_param(&elem.raw_line, name)).unwrap()
+}
+
+const LDE_FINGERS: &str = "\
+M0 Y A VSS VSS nfet w=1u l=0.1u nfin=4 ad=1p as=1p pd=1u ps=1u lpe0=0.001
+M1 Y A VSS VSS nfet w=1u l=0.1u nfin=4 ad=1p as=1p pd=1u ps=1u lpe0=0.002
+M2 Y A VSS VSS nfet w=1u l=0.1u nfin=4 ad=1p as=1p pd=1u ps=1u lpe0=0.003
+M3 Y A VSS VSS nfet w=1u l=0.1u nfin=4 ad=1p as=1p pd=1u ps=1u lpe0=0.004
+";
+
+#[test]
+fn key_params_merge_fingers_differing_only_in_non_key_params() {
+    let subckt = subckt_from_str("lde-keyed", LDE_FINGERS, "A Y VDD VSS");
+    let strict = merge_parallel_devices(&subckt, &BTreeSet::new());
+    assert_eq!(strict.elements.len(), 4);
+
+    let result = merge_parallel_devices_with(&subckt, &keyed(&["w", "L", "nfin"]));
+    let elements = &result.subcircuit.elements;
+    assert_eq!(elements.len(), 1);
+    assert_eq!(elements[0].name, "M0");
+    assert_eq!(instance_param(&elements[0].raw_line, "m"), "4");
+    assert!((param_f64(&elements[0], "lpe0") - 0.0025).abs() < 1e-15);
+    // Values that already agree keep their original spelling.
+    assert_eq!(instance_param(&elements[0].raw_line, "w"), "1u");
+    // Junctions outside the key keep the default positive-value averaging.
+    assert!((param_f64(&elements[0], "ad") - 1e-12).abs() < 1e-24);
+
+    assert_eq!(result.merges.len(), 1);
+    assert_eq!(result.merges[0].survivor, "M0");
+    assert_eq!(result.merges[0].members, ["M0", "M1", "M2", "M3"]);
+    assert_eq!(result.merges[0].m, "4");
+}
+
+#[test]
+fn key_params_must_match_exactly() {
+    let subckt = subckt_from_str(
+        "lde-key-differs",
+        "M0 Y A VSS VSS nfet w=1u l=0.1u lpe0=1\n\
+         M1 Y A VSS VSS nfet w=2u l=0.1u lpe0=1\n",
+        "A Y VDD VSS",
+    );
+    let result = merge_parallel_devices_with(&subckt, &keyed(&["w", "l"]));
+    assert_eq!(result.subcircuit.elements.len(), 2);
+    assert!(result.merges.is_empty());
+}
+
+#[test]
+fn non_key_params_are_m_weighted_averaged() {
+    let subckt = subckt_from_str(
+        "lde-weighted",
+        "M0 Y A VSS VSS nfet w=1u l=0.1u lpe0=1 m=1\n\
+         M1 Y A VSS VSS nfet w=1u l=0.1u lpe0=5 m=3\n",
+        "A Y VDD VSS",
+    );
+    let result = merge_parallel_devices_with(&subckt, &keyed(&["w", "l"]));
+    let elements = &result.subcircuit.elements;
+    assert_eq!(elements.len(), 1);
+    assert_eq!(instance_param(&elements[0].raw_line, "m"), "4");
+    assert!((param_f64(&elements[0], "lpe0") - 4.0).abs() < 1e-12);
+}
+
+#[test]
+fn non_key_params_that_cannot_be_averaged_block_the_merge() {
+    // A differing symbolic value, or a value only some fingers carry, has no
+    // defined average, so those fingers stay apart.
+    for body in [
+        "M0 Y A VSS VSS nfet w=1u l=0.1u flavour=lvt\nM1 Y A VSS VSS nfet w=1u l=0.1u flavour=hvt\n",
+        "M0 Y A VSS VSS nfet w=1u l=0.1u lpe0=1\nM1 Y A VSS VSS nfet w=1u l=0.1u\n",
+        "M0 Y A VSS VSS nfet w=1u l=0.1u lpe0=1\nM1 Y A VSS VSS nfet w=1u l=0.1u lpe0=p1\n",
+    ] {
+        let subckt = subckt_from_str("lde-unaverageable", body, "A Y VDD VSS");
+        let result = merge_parallel_devices_with(&subckt, &keyed(&["w", "l"]));
+        assert_eq!(result.subcircuit.elements.len(), 2, "{body}");
+    }
+    // The same symbolic value on every finger is fine.
+    let subckt = subckt_from_str(
+        "lde-same-symbol",
+        "M0 Y A VSS VSS nfet w=1u l=0.1u flavour=lvt\nM1 Y A VSS VSS nfet w=1u l=0.1u flavour=lvt\n",
+        "A Y VDD VSS",
+    );
+    let result = merge_parallel_devices_with(&subckt, &keyed(&["w", "l"]));
+    assert_eq!(result.subcircuit.elements.len(), 1);
+}
+
+#[test]
+fn a_key_param_also_keys_its_drain_source_partner() {
+    // X1 is written S..D, so the canonical flip turns its sa=6 sb=1 into
+    // sa=1 sb=6. Keying on sa must key sb too, or sb would be averaged.
+    let subckt = subckt_from_str(
+        "lde-partner",
+        "X0 D G S B nfet w=1u l=0.1u sa=1 sb=5\n\
+         X1 S G D B nfet w=1u l=0.1u sa=6 sb=1\n",
+        "D G S B",
+    );
+    let result = merge_parallel_devices_with(&subckt, &keyed(&["w", "l", "sa"]));
+    assert_eq!(result.subcircuit.elements.len(), 2);
+}
+
+fn fingers(count: usize, lpe0: impl Fn(usize) -> f64) -> String {
+    (0..count)
+        .map(|i| format!("M{i} Y A VSS VSS nfet w=1u l=0.1u lpe0={}\n", lpe0(i)))
+        .collect()
+}
+
+#[test]
+fn buckets_cap_merged_group_size_and_conserve_m() {
+    let subckt = subckt_from_str("bucket", &fingers(20, |i| i as f64), "A Y VDD VSS");
+    let options = MergeOptions {
+        bucket: Some(8),
+        ..keyed(&["w", "l"])
+    };
+    let result = merge_parallel_devices_with(&subckt, &options);
+    let elements = &result.subcircuit.elements;
+    let m: Vec<_> = elements
+        .iter()
+        .map(|e| instance_param(&e.raw_line, "m"))
+        .collect();
+    assert_eq!(m, ["8", "8", "4"]);
+    let names: Vec<_> = elements.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["M0", "M8", "M16"]);
+
+    let one = MergeOptions {
+        bucket: Some(1),
+        ..keyed(&["w", "l"])
+    };
+    let unmerged = merge_parallel_devices_with(&subckt, &one);
+    assert_eq!(unmerged.subcircuit.elements, subckt.elements);
+    assert!(unmerged.merges.is_empty());
+}
+
+#[test]
+fn sort_param_orders_fingers_before_bucketing() {
+    // lpe0 values interleave in input order: 0, 10, 1, 11, 2, 12, ...
+    let subckt = subckt_from_str(
+        "bucket-sorted",
+        &fingers(6, |i| {
+            if i % 2 == 0 {
+                (i / 2) as f64
+            } else {
+                10.0 + (i / 2) as f64
+            }
+        }),
+        "A Y VDD VSS",
+    );
+    let options = MergeOptions {
+        bucket: Some(3),
+        sort_param: Some("LPE0".to_string()),
+        ..keyed(&["w", "l"])
+    };
+    let result = merge_parallel_devices_with(&subckt, &options);
+    let elements = &result.subcircuit.elements;
+    assert_eq!(elements.len(), 2);
+    // Each bucket spans one cluster, and survives as its first input finger.
+    assert_eq!(elements[0].name, "M0");
+    assert!((param_f64(&elements[0], "lpe0") - 1.0).abs() < 1e-12);
+    assert_eq!(elements[1].name, "M1");
+    assert!((param_f64(&elements[1], "lpe0") - 11.0).abs() < 1e-12);
+    assert_eq!(result.merges[0].members, ["M0", "M2", "M4"]);
+    assert_eq!(result.merges[1].members, ["M1", "M3", "M5"]);
+}
+
+#[test]
+fn default_merge_reports_its_groups() {
+    let subckt = subckt_from_str(
+        "report",
+        "M0 Y A VSS VSS nfet w=1u l=0.1u\nM1 Y A VSS VSS nfet w=1u l=0.1u\n",
+        "A Y VDD VSS",
+    );
+    let result = merge_parallel_devices_with(&subckt, &MergeOptions::default());
+    assert_eq!(
+        result.subcircuit,
+        merge_parallel_devices(&subckt, &BTreeSet::new())
+    );
+    assert_eq!(result.merges.len(), 1);
+    assert_eq!(result.merges[0].members, ["M0", "M1"]);
+}
+
+fn run_cli(name: &str, body: &str, options: &[&str]) -> std::process::Output {
+    let source = temp_file(&format!("{name}-input.spice"));
+    let output = temp_file(&format!("{name}-output.spice"));
+    fs::write(
+        &source,
+        format!(".subckt cell A Y VDD VSS\n{body}.ends cell\n"),
+    )
+    .unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_rc-reduce"))
+        .arg(&source)
+        .arg("-o")
+        .arg(&output)
+        .args(options)
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(source);
+    let _ = fs::remove_file(output);
+    result
+}
+
+#[test]
+fn cli_keyed_bucketed_merge_and_reports() {
+    let body = fingers(5, |i| i as f64);
+    let merged = reduce_fixture(
+        "cli-keyed",
+        body.trim_end(),
+        &[
+            "-a",
+            "lump",
+            "--merge-key-params",
+            "w,l",
+            "--merge-bucket=2",
+            "--merge-sort-param",
+            "lpe0",
+        ],
+    );
+    assert_eq!(merged.elements.len(), 3);
+
+    for algorithm in ["lump", "ideal-cell"] {
+        let out = run_cli(
+            &format!("cli-verbose-{algorithm}"),
+            &body,
+            &["-a", algorithm, "--merge-key-params", "w,l", "--verbose"],
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}");
+        assert!(
+            stdout.contains("Merged devices: M0 <- M0, M1, M2, M3, M4 (m=5)"),
+            "{stdout}"
+        );
+        let out = run_cli(
+            &format!("cli-explain-{algorithm}"),
+            &body,
+            &["-a", algorithm, "--merge-key-params", "w,l", "--explain"],
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(
+                "\"merged_devices\":[{\"survivor\":\"M0\",\"members\":[\"M0\",\"M1\",\"M2\",\"M3\",\"M4\"],\"m\":\"5\"}]"
+            ),
+            "{stdout}"
+        );
+    }
+
+    // --no-merge-devices wins over the merge options.
+    let unmerged = reduce_fixture(
+        "cli-keyed-off",
+        body.trim_end(),
+        &[
+            "-a",
+            "lump",
+            "--merge-key-params",
+            "w,l",
+            "--no-merge-devices",
+        ],
+    );
+    assert_eq!(unmerged.elements.len(), 5);
+}
+
+#[test]
+fn cli_rejects_invalid_merge_options() {
+    for options in [
+        &["--merge-bucket", "0"][..],
+        &["--merge-bucket", "-1"],
+        &["--merge-bucket", "x"],
+        &["--merge-sort-param", "lpe0"],
+        &["--merge-key-params", ","],
+        &["--merge-key-params", "w,m"],
+    ] {
+        let mut args = vec!["-a", "lump"];
+        args.extend_from_slice(options);
+        let out = run_cli("cli-invalid", "", &args);
+        assert!(!out.status.success(), "{options:?} was accepted");
+    }
 }

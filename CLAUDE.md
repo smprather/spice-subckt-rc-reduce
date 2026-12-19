@@ -33,6 +33,8 @@ parallelism is built on `std::thread`, not rayon.
 - `src/merge.rs` — Series and parallel reduction
 - `src/lump.rs` — LPE island contraction and feedthrough π and T models
 - `src/ports.rs` — Body-tap paths and supply detection
+- `src/device_merge.rs` — Parallel-FET merging: strict, keyed (`--merge-key-params`) and bucketed
+- `src/explain.rs` — `--explain` JSON report rendering
 
 ## Domain Context
 
