@@ -59,6 +59,8 @@ rc-reduce cells/*.subckt --output-dir reduced/
 | `--short-body-to-rail` | Tie recognized FET bodies to a unique local rail | off |
 | `--body-max-resistance <R>` | Maximum body-to-port path resistance in ohms | `2500` |
 | `--fet-models <LIST>` | Additional four-terminal FET wrapper names | empty |
+| `--merge-devices` | Combine compatible parallel MOSFETs by summing `m` | on for `lump` |
+| `--no-merge-devices` | Keep parallel devices as separate instances | — |
 | `--approximate` | Allow approximate TICER capacitance redistribution | off |
 | `--explain` | Emit one JSON report per subcircuit to stdout | off |
 | `-j, --jobs <N>` | Subcircuits reduced in parallel | CPU count |
@@ -153,6 +155,18 @@ reference an interior node stay intact. Ideal voltage-source terminals are
 kept distinct. Lump mode is intended for fast functional simulation where
 internal wire delay and supply droop can be approximated by a compact
 resistive network.
+
+### Parallel MOSFET merging
+
+`lump` runs this pass after it collapses the routing resistors. The pass
+combines compatible primitive MOSFETs and recognized four-terminal wrappers
+that share the same terminal connections, model, and electrical parameters.
+The resulting instance retains the sum of the input multiplicities in `m`.
+Explicit positive junction areas and perimeters are weighted by input
+multiplicity. Individual current measurements protect the named devices.
+
+Use `--no-merge-devices` to retain all device instances, or
+`--merge-devices` to request merging with another reduction algorithm.
 
 ### Body shorting for standard cells
 
