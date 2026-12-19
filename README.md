@@ -185,6 +185,19 @@ The resulting instance retains the sum of the input multiplicities in `m`.
 Explicit positive junction areas and perimeters are weighted by input
 multiplicity. Individual current measurements protect the named devices.
 
+A four-pin `X` instance counts as a FET when its model is a recognized MOS
+wrapper or is listed in `--fet-models`. Otherwise it needs both a FET-like
+model name (a token starting with `nmos`, `pmos`, `nfet`, `pfet`, `nch` or
+`pch`, such as `nch_svt_mac` or `sg13_lv_nmos`) and FET geometry (`l` with `w`
+or `nfin`). Other four-pin subcircuits are never given an `m`.
+
+Fingers written with drain and source reversed are merged by swapping the
+paired parameters (`ad`/`as`, `pd`/`ps`, `nrd`/`nrs`, `sa`/`sb`, `rbpd`/`rbps`,
+`rbdb`/`rbsb`). The swap is only made when every parameter is known to be
+symmetric under it. `geomod`, `rgeo` and `swjunasy` allow it only when zero.
+Fingers with any other parameter keep their orientation, and still merge with
+fingers that have the same orientation.
+
 Use `--no-merge-devices` to retain all device instances, or
 `--merge-devices` to request merging with another reduction algorithm.
 
@@ -212,8 +225,12 @@ C1 n1 0 1.5pF
 ```
 
 - `+` continuation lines are folded into the line they extend.
-- Values may carry unit text: `1.5pF`, `1kohm`, `10nH` all parse. Everything
-  after the SPICE scale suffix is ignored. As in SPICE, a bare `F` means femto.
+- Values may carry unit text: `1.5pF`, `1kohm`, `10nH` all parse. Letters
+  after the SPICE scale suffix are ignored. As in SPICE, a bare `F` means femto
+  and `A` means atto (`100a` is `1e-16`).
+- A value whose tail is not just letters is not a number. `1u*2`, `1f+2f` and
+  `2r_poly` are treated as expressions or model names and left unchanged, so
+  they never compare equal to a different value.
 - `MEG` is megohms; `M` on input is milli.
 
 ## Negative passives
@@ -303,6 +320,8 @@ can miss changes at transistor taps.
   case-insensitive, `m` cannot disambiguate it. Values from `0.001` to `999.9`
   are written as plain decimals — `0.6`, never `600M`. `M` is still accepted on
   input.
+- **The atto suffix is never written** either, since not every simulator
+  accepts it. Values below femto use scientific notation, such as `3e-16`.
 - **Written numeric passives round-trip** at the precision used by the reducer.
 
 ## Diagnostics and exit status

@@ -269,3 +269,116 @@ fn skips_probed_devices_and_non_fet_four_pin_subckts() {
     let merged_custom = merge_parallel_devices(&subckt, &BTreeSet::from(["inv_cell".into()]));
     assert_eq!(merged_custom.elements.len(), 4);
 }
+
+#[test]
+fn ds_flip_exchanges_asymmetric_body_resistances() {
+    // Issue #6: M0 and M1 are the same device written with D and S reversed.
+    // The drain-side body resistances (rbpd, rbdb) must follow the drain.
+    let subckt = subckt_from_str(
+        "rb-flip",
+        "M0 Y A VDD VSS nch w=1u l=0.1u rbpd=10 rbps=20 rbdb=1 rbsb=2\n\
+         M1 VDD A Y VSS nch w=1u l=0.1u rbpd=20 rbps=10 rbdb=2 rbsb=1\n",
+        "Y A VDD VSS",
+    );
+    let merged = merge_parallel_devices(&subckt, &BTreeSet::new());
+    assert_eq!(merged.elements.len(), 1, "{:?}", merged.elements);
+    let line = &merged.elements[0].raw_line;
+    assert_eq!(instance_param(line, "m"), "2");
+    let drain = &merged.elements[0].nodes[0];
+    let (rbpd, rbdb) = if drain == "Y" {
+        ("10", "1")
+    } else {
+        ("20", "2")
+    };
+    assert_eq!(instance_param(line, "rbpd"), rbpd, "{line}");
+    assert_eq!(instance_param(line, "rbdb"), rbdb, "{line}");
+}
+
+#[test]
+fn asymmetric_geometry_modes_block_ds_flip() {
+    // Issue #6: geomod, rgeo and swjunasy describe drain and source
+    // differently, so a reversed finger is a different device.
+    for param in ["geomod=1", "rgeo=1", "swjunasy=1"] {
+        let subckt = subckt_from_str(
+            "asym-mode",
+            &format!(
+                "X0 D G S B nfet w=1u l=0.1u {param}\n\
+                 X1 S G D B nfet w=1u l=0.1u {param}\n"
+            ),
+            "D G S B",
+        );
+        let merged = merge_parallel_devices(&subckt, &BTreeSet::new());
+        assert_eq!(merged.elements.len(), 2, "{param} allowed a D/S flip");
+    }
+    // A zero mode is symmetric and still flips.
+    let subckt = subckt_from_str(
+        "sym-mode",
+        "X0 D G S B nfet w=1u l=0.1u geomod=0 rgeo=0 swjunasy=0\n\
+         X1 S G D B nfet w=1u l=0.1u geomod=0 rgeo=0 swjunasy=0\n",
+        "D G S B",
+    );
+    let merged = merge_parallel_devices(&subckt, &BTreeSet::new());
+    assert_eq!(merged.elements.len(), 1);
+}
+
+#[test]
+fn non_mos_four_pin_subcircuit_with_w_and_l_is_not_merged() {
+    // Issue #7: w and l alone do not make a subcircuit a FET.
+    let subckt = subckt_from_str(
+        "non-mos-wl",
+        "X1 A B C D myresistor w=1u l=2u\n\
+         X2 A B C D myresistor w=1u l=2u\n",
+        "A B C D",
+    );
+    let merged = merge_parallel_devices(&subckt, &BTreeSet::new());
+    assert_eq!(merged.elements.len(), 2);
+    assert!(merged.elements.iter().all(|e| !e.params.contains_key("m")));
+
+    // An explicit --fet-models entry still opts it in.
+    let opted = merge_parallel_devices(&subckt, &BTreeSet::from(["myresistor".into()]));
+    assert_eq!(opted.elements.len(), 1);
+}
+
+#[test]
+fn fet_named_wrappers_without_fet_geometry_are_not_merged() {
+    // A FET-like name is not enough on its own either.
+    let subckt = subckt_from_str(
+        "fet-name-only",
+        "X1 A B C D nch_sense_amp gain=2\n\
+         X2 A B C D nch_sense_amp gain=2\n",
+        "A B C D",
+    );
+    let merged = merge_parallel_devices(&subckt, &BTreeSet::new());
+    assert_eq!(merged.elements.len(), 2);
+}
+
+#[test]
+fn expression_valued_params_never_compare_equal() {
+    // Issue #5: `1u*2` and `1u*4` both used to normalise to 1e-6 and merge.
+    let merged = reduce_fixture(
+        "expr-widths",
+        "M1 Y A VSS VSS nmos w=1u*2 ad=1f+2f\n\
+         M2 Y A VSS VSS nmos w=1u*4 ad=1f+9f",
+        &["-a", "lump"],
+    );
+    assert_eq!(merged.elements.len(), 2);
+    assert_eq!(instance_param(&merged.elements[0].raw_line, "w"), "1u*2");
+    assert_eq!(instance_param(&merged.elements[0].raw_line, "ad"), "1f+2f");
+}
+
+#[test]
+fn atto_junction_areas_average_at_their_real_scale() {
+    // Issue #4: 50a and 60a used to average to 55 square metres.
+    let merged = reduce_fixture(
+        "atto-ad",
+        "M1 Y A VSS VSS nmos w=1u l=0.1u ad=50a\n\
+         M2 Y A VSS VSS nmos w=1u l=0.1u ad=60a",
+        &["-a", "lump"],
+    );
+    assert_eq!(merged.elements.len(), 1);
+    // Canonical D/S order may put Y on either side; read the junction at Y.
+    let elem = &merged.elements[0];
+    let key = if elem.nodes[0] == "Y" { "ad" } else { "as" };
+    let area = parse_value(instance_param(&elem.raw_line, key)).unwrap();
+    assert!((area - 55e-18).abs() < 1e-27, "{key}={area}");
+}

@@ -32,8 +32,6 @@ const SYMMETRIC_FET_PARAMS: &[&str] = &[
     "xw",
     "ld",
     "wd",
-    "rgeo",
-    "geomod",
     "ngcon",
     "rgatemod",
     "rbodymod",
@@ -46,7 +44,6 @@ const SYMMETRIC_FET_PARAMS: &[&str] = &[
     "acnqsmod",
     "swgeo",
     "swgatemod",
-    "swjunasy",
     "swrgeo",
     "delvto",
     "mulu0",
@@ -56,6 +53,17 @@ const SYMMETRIC_FET_PARAMS: &[&str] = &[
     "trise",
     "dta",
 ];
+
+/// Mode selectors that describe the drain and source ends differently. A
+/// device carrying one may only be flipped when it is zero, which selects the
+/// symmetric case: isolated/isolated for `geomod`, no diffusion resistance for
+/// `rgeo`, and drain junctions sharing the source parameters for `swjunasy`.
+const ZERO_SYMMETRIC_FET_PARAMS: &[&str] = &["geomod", "rgeo", "swjunasy"];
+
+/// Name fragments that mark a subcircuit model as a FET wrapper, matched as the
+/// prefix of a token between non-alphanumeric separators (`nch_svt_mac`,
+/// `sg13_lv_nmos`, `sky130_fd_pr__nfet_01v8`).
+const FET_NAME_PREFIXES: &[&str] = &["nmos", "pmos", "nfet", "pfet", "nch", "pch"];
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum ParamKeyValue {
@@ -102,10 +110,14 @@ struct Candidate {
 ///
 /// Safety rules:
 /// - Never folds instances into `nf` or `ng` (always accumulates `m` cleanly).
+/// - Treats a 4-pin `X` as a FET only when its model is recognised (including
+///   `--fet-models`), or when its name looks like a FET and it carries FET
+///   geometry (`l` with `w` or `nfin`). Neither signal alone is enough.
 /// - Canonicalizes drain/source pin order (`D <-> S`, swapping `ad<->as`,
-///   `pd<->ps`, `nrd<->nrs`, `sa<->sb`) ONLY when all parameter keys belong to a
-///   known symmetric/swappable FET parameter set; devices with unfamiliar
-///   parameters keep their original `(D, S)` orientation.
+///   `pd<->ps`, `nrd<->nrs`, `sa<->sb`, `rbpd<->rbps`, `rbdb<->rbsb`) ONLY when
+///   all parameter keys belong to a known symmetric/swappable FET parameter set
+///   and any `geomod`/`rgeo`/`swjunasy` is zero; other devices keep their
+///   original `(D, S)` orientation.
 /// - Weighted-averages explicit positive `ad`/`as`/`pd`/`ps` across merged
 ///   fingers without mixing omitted, zero, or expression-valued junctions.
 /// - Never merges devices whose current is probed by name (`I(name)`), or lines
@@ -187,6 +199,23 @@ struct ParsedDeviceLine {
     params: Vec<ParamEntry>,
 }
 
+fn has_fet_name(model: &str) -> bool {
+    model
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| {
+            FET_NAME_PREFIXES
+                .iter()
+                .any(|prefix| token.starts_with(prefix))
+        })
+}
+
+fn flips_symmetrically(entry: &ParamEntry) -> bool {
+    let key = entry.key_lower.as_str();
+    SYMMETRIC_FET_PARAMS.contains(&key)
+        || (ZERO_SYMMETRIC_FET_PARAMS.contains(&key) && parse_value(&entry.val) == Ok(0.0))
+}
+
 fn has_param(params: &[ParamEntry], target_lower: &str) -> bool {
     params.iter().any(|entry| entry.key_lower == target_lower)
 }
@@ -213,7 +242,8 @@ fn analyze_candidate(
     let parsed = parse_device_line(&elem.raw_line, &elem.nodes)?;
     let is_fet = elem.element_type == "M"
         || fet_body_node(elem, extra_lower).is_some()
-        || (has_param(&parsed.params, "l")
+        || (has_fet_name(&parsed.model)
+            && has_param(&parsed.params, "l")
             && (has_param(&parsed.params, "w") || has_param(&parsed.params, "nfin")));
     if !is_fet {
         return None;
@@ -228,9 +258,7 @@ fn analyze_candidate(
         elem.nodes[3].clone(),
     ];
 
-    let can_flip_ds = params
-        .iter()
-        .all(|entry| SYMMETRIC_FET_PARAMS.contains(&entry.key_lower.as_str()));
+    let can_flip_ds = params.iter().all(flips_symmetrically);
 
     if can_flip_ds && nodes[2].to_ascii_lowercase() < nodes[0].to_ascii_lowercase() {
         nodes.swap(0, 2);
@@ -453,6 +481,10 @@ fn swap_ds_key(key_lower: &str) -> Option<&'static str> {
         "nrs" => Some("nrd"),
         "sa" => Some("sb"),
         "sb" => Some("sa"),
+        "rbpd" => Some("rbps"),
+        "rbps" => Some("rbpd"),
+        "rbdb" => Some("rbsb"),
+        "rbsb" => Some("rbdb"),
         _ => None,
     }
 }
