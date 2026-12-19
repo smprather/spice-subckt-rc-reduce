@@ -187,6 +187,23 @@ struct ParsedDeviceLine {
     params: Vec<ParamEntry>,
 }
 
+fn is_fet_model_name(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .collect();
+    tokens.iter().any(|tok| {
+        matches!(
+            *tok,
+            "nmos" | "pmos" | "nfet" | "pfet" | "nch" | "pch" | "mos" | "fet"
+        ) || tok.starts_with("nmos")
+            || tok.starts_with("pmos")
+            || tok.starts_with("nfet")
+            || tok.starts_with("pfet")
+    })
+}
+
 fn has_param(params: &[ParamEntry], target_lower: &str) -> bool {
     params.iter().any(|entry| entry.key_lower == target_lower)
 }
@@ -213,8 +230,7 @@ fn analyze_candidate(
     let parsed = parse_device_line(&elem.raw_line, &elem.nodes)?;
     let is_fet = elem.element_type == "M"
         || fet_body_node(elem, extra_lower).is_some()
-        || (has_param(&parsed.params, "l")
-            && (has_param(&parsed.params, "w") || has_param(&parsed.params, "nfin")));
+        || is_fet_model_name(&parsed.model);
     if !is_fet {
         return None;
     }

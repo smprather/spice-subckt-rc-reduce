@@ -269,3 +269,15 @@ fn skips_probed_devices_and_non_fet_four_pin_subckts() {
     let merged_custom = merge_parallel_devices(&subckt, &BTreeSet::from(["inv_cell".into()]));
     assert_eq!(merged_custom.elements.len(), 4);
 }
+
+#[test]
+fn non_mos_four_pin_subcircuit_with_w_and_l_is_not_merged() {
+    let body = "X1 A B C D myresistor w=1u l=2u\n\
+                X2 A B C D myresistor w=1u l=2u";
+    let mut subckt = subckt_from_str("non-mos-wl", body, "A B C D");
+    let extra = BTreeSet::new();
+    let merged_count = merge_parallel_devices(&mut subckt, &extra);
+    assert_eq!(merged_count, 0);
+    assert_eq!(subckt.elements.len(), 2);
+    assert!(subckt.elements.iter().all(|e| !e.raw_line.contains("m=")));
+}
